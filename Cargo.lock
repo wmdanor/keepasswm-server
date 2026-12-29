@@ -148,7 +148,7 @@ dependencies = [
 [[package]]
 name = "keepasswm-core-sync-protocol"
 version = "0.1.0"
-source = "git+https://github.com/wmdanor/keepasswm-core.git?rev=169b268713b092f530aa67efc1fab54314137eee#169b268713b092f530aa67efc1fab54314137eee"
+source = "git+https://github.com/wmdanor/keepasswm-core.git?rev=ce40b41bf344f212a9e5d5c4d742fed890fc4bd8#ce40b41bf344f212a9e5d5c4d742fed890fc4bd8"
 dependencies = [
  "prost",
 ]
