@@ -433,7 +433,9 @@ impl Storage {
         current_size: u64,
         current_hash: VaultHash,
     ) -> Result<OwnedFd, StorageError> {
-        let vault_backup_dir_fd = ensure_private_subdir(&self.backups_dir_fd, vault.as_str())?;
+        let vault_backup_dir_name = format!("{}.d", vault.as_str());
+        let vault_backup_dir_fd =
+            ensure_private_subdir(&self.backups_dir_fd, &vault_backup_dir_name)?;
 
         let since_epoch = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1138,7 +1140,7 @@ mod tests {
         assert!(
             !dir.path()
                 .join(BACKUPS_DIR_NAME)
-                .join("personal.kdbx")
+                .join("personal.kdbx.d")
                 .exists()
         );
 
@@ -1150,9 +1152,9 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, PutOutcome::Conflict(s1));
 
-        // Seed an admin-created subdirectory and custom .kdbx file inside .backups/personal.kdbx/
+        // Seed an admin-created subdirectory and custom .kdbx file inside .backups/personal.kdbx.d/
         // to prove prune_backups ignores both and never fails with EISDIR.
-        let vault_bak_dir = dir.path().join(BACKUPS_DIR_NAME).join("personal.kdbx");
+        let vault_bak_dir = dir.path().join(BACKUPS_DIR_NAME).join("personal.kdbx.d");
         std::fs::create_dir_all(vault_bak_dir.join("keep.kdbx")).unwrap();
         std::fs::write(vault_bak_dir.join("manual.kdbx"), b"admin-note").unwrap();
 
@@ -1270,7 +1272,7 @@ mod tests {
         assert!(
             !dir.path()
                 .join(BACKUPS_DIR_NAME)
-                .join("bounds.kdbx")
+                .join("bounds.kdbx.d")
                 .exists()
         );
         let mut snap_max = store.open_for_get(&vault).unwrap();

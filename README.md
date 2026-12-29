@@ -8,7 +8,7 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 - **No daemon, no open WAN ports, no TLS certificates:** OpenSSH launches `keepasswm-server` on demand via `ForceCommand` over your home LAN or WireGuard VPN using SSH public-key authentication.
 - **Atomic compare-and-swap (`put`):** Uploads stream directly to a `0600` temporary file (refusing symlinks), acquire an exclusive `flock`, verify `expected_sha256` against the current vault, `fsync`, and atomically `rename`. Concurrent writers never overwrite each other — a conflict returns the current vault metadata so the client merges locally and retries.
 - **Sub-second cross-device push:** Linux `inotify` watches the data directory and delivers `changed` events over open SSH sessions as soon as another device saves a vault, with periodic `heartbeat` frames to keep connections healthy.
-- **Immutable encrypted backups:** Every successful overwrite archives the previous encrypted `.kdbx` under `.backups/<vault>/` (retaining the newest 50 copies by default). Backup paths are never reachable through the sync protocol.
+- **Immutable encrypted backups:** Every successful overwrite archives the previous encrypted `.kdbx` under `.backups/<vault>.d/` (retaining the newest 50 copies by default). Backup paths are never reachable through the sync protocol.
 
 ## Quick Setup (Home Linux Server over LAN or WireGuard)
 
@@ -21,19 +21,30 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 2. **Create a dedicated unprivileged user and private vault directory:**
 
    ```bash
-   sudo useradd --system --create-home --shell /usr/sbin/nologin keepasswm-server
+   sudo useradd --system --create-home --shell /bin/sh keepasswm-server
+   sudo usermod -p '*' keepasswm-server
    sudo install -d -m 0700 -o keepasswm-server -g keepasswm-server /var/lib/keepasswm-server
    sudo install -d -m 0700 -o keepasswm-server -g keepasswm-server /home/keepasswm-server/.ssh
    ```
 
-3. **Authorize each device's SSH public key** in `/home/keepasswm-server/.ssh/authorized_keys` (owned by `keepasswm-server`, mode `0600`):
+   - `--shell /bin/sh` is required because OpenSSH invokes `ForceCommand` via `$SHELL -c "..."` (using `/usr/sbin/nologin` breaks sync sessions). Interactive shell access remains impossible once `ForceCommand`, `PermitTTY no`, and `AllowTcpForwarding no` are configured below.
+   - `sudo usermod -p '*' keepasswm-server` replaces the `!` locked-account marker that `useradd --system` writes into `/etc/shadow`. With OpenSSH's default `UsePAM yes` (such as on Debian/Ubuntu), a `!` entry rejects SSH public-key logins too; `*` keeps password logins impossible while allowing SSH public-key authentication.
+
+3. **Authorize each device's SSH public key** in `/home/keepasswm-server/.ssh/authorized_keys`:
 
    ```text
    restrict ssh-ed25519 AAAA... desktop-device
    restrict ssh-ed25519 AAAA... android-device
    ```
 
-   *(Optionally bind the command per key with `restrict,command="/usr/local/bin/keepasswm-server --data-dir /var/lib/keepasswm-server"` if you do not use a `Match User` `ForceCommand` block.)*
+   Set strict ownership and permissions so `sshd` accepts the file:
+
+   ```bash
+   sudo chown keepasswm-server:keepasswm-server /home/keepasswm-server/.ssh/authorized_keys
+   sudo chmod 600 /home/keepasswm-server/.ssh/authorized_keys
+   ```
+
+   Use dedicated vault-sync SSH keys for `keepasswm-server`, kept separate from the SSH admin key you use to manage the server and run `sudo keepasswm-server-update`. *(Optionally bind the command per key with `restrict,command="/usr/local/bin/keepasswm-server --data-dir /var/lib/keepasswm-server"` if you do not use a `Match User` `ForceCommand` block.)*
 
 4. **Restrict the account in `/etc/ssh/sshd_config.d/keepasswm-server.conf`** (note that `sshd` overrides `authorized_keys` `command=` when `ForceCommand` is set):
 
@@ -51,7 +62,7 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
        PermitTTY no
    ```
 
-   Reload OpenSSH (`sudo sshd -t && sudo systemctl reload sshd`) and keep SSH reachable only on your LAN or WireGuard interface.
+   If your `/etc/ssh/sshd_config` restricts logins with `AllowUsers` (or `AllowGroups`), add `keepasswm-server` to that directive as well. Reload OpenSSH (`sudo sshd -t && sudo systemctl reload sshd`) and keep SSH reachable only on your LAN or WireGuard interface.
 
 ## Updating over SSH (Headless Servers)
 
@@ -62,12 +73,16 @@ Every merge to `main` automatically builds and publishes a versioned stable GitH
 ### One-Time Updater Install
 
 ```bash
-tmp_updater="$(mktemp)"
-curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
-  https://raw.githubusercontent.com/wmdanor/keepasswm-server/main/scripts/keepasswm-server-update.sh \
-  -o "$tmp_updater"
-sudo install -m 0755 -o root -g root "$tmp_updater" /usr/local/bin/keepasswm-server-update
-rm -f "$tmp_updater"
+(
+  set -eu
+  tmp_updater="$(mktemp)"
+  trap 'rm -f "$tmp_updater"' EXIT
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    https://raw.githubusercontent.com/wmdanor/keepasswm-server/main/scripts/keepasswm-server-update.sh \
+    -o "$tmp_updater" && \
+    test -s "$tmp_updater" && \
+    sudo install -m 0755 -o root -g root "$tmp_updater" /usr/local/bin/keepasswm-server-update
+)
 ```
 
 ### Non-Interactive SSH Update Commands

@@ -418,7 +418,7 @@ fn concurrent_eight_writers_cas_stress() {
 
     // Backups match every superseded version exactly.
     let mut actual_backup_hashes = BTreeSet::new();
-    for entry in std::fs::read_dir(dir.path().join(".backups").join("race.kdbx")).unwrap() {
+    for entry in std::fs::read_dir(dir.path().join(".backups").join("race.kdbx.d")).unwrap() {
         let bytes = std::fs::read(entry.unwrap().path()).unwrap();
         actual_backup_hashes.insert(sha256_hash(&bytes));
     }
@@ -586,7 +586,7 @@ fn immutable_backup_rotation_and_path_isolation() {
     assert!(client.close_and_wait().success());
 
     // Exactly 4 backups retained: v3, v4, v5, v6 (v1, v2 pruned; v7 is active).
-    let backup_dir = dir.path().join(".backups").join("vault.kdbx");
+    let backup_dir = dir.path().join(".backups").join("vault.kdbx.d");
     let backup_dir_mode = std::fs::metadata(&backup_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(backup_dir_mode, 0o700);
 
@@ -607,6 +607,7 @@ fn immutable_backup_rotation_and_path_isolation() {
     // Protocol rejects attempts to reach .backups/, parent dirs, or lock file.
     for bad_name in [
         ".backups/vault.kdbx",
+        ".backups/vault.kdbx.d",
         "../vault.kdbx",
         ".keepasswm-server.lock",
         "sub/vault.kdbx",
