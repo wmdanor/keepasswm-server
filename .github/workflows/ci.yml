@@ -187,7 +187,15 @@ jobs:
           key: musl-builds
 
       - name: Build static x86_64 and aarch64 musl binaries
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          set -euo pipefail
+          if [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid HEAD SHA: ${HEAD_SHA}"
+            exit 1
+          fi
+          export KEEPASSWM_BUILD_SHA="${HEAD_SHA:0:7}"
           cargo build --release --locked --target x86_64-unknown-linux-musl
           cargo build --release --locked --target aarch64-unknown-linux-musl
 
@@ -196,6 +204,8 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
+          set -euo pipefail
+          SHORT_SHA="${HEAD_SHA:0:7}"
           X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-server"
           ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-server"
 
@@ -218,7 +228,12 @@ jobs:
             exit 1
           fi
 
-          "${X86_BIN}" --version
+          VER_OUT="$("${X86_BIN}" --version)"
+          echo "${VER_OUT}"
+          if [[ "${VER_OUT}" != *"(${SHORT_SHA})"* ]]; then
+            echo "::error::Expected --version output to include (${SHORT_SHA}), got: ${VER_OUT}"
+            exit 1
+          fi
           ls -lh "${X86_BIN}" "${ARM_BIN}"
 
           mkdir -p dist/x86_64 dist/aarch64

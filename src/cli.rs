@@ -103,9 +103,29 @@ impl Config {
     }
 }
 
+/// Formats the version string reported by `--version`, appending a build commit
+/// SHA in parentheses when `build_sha` is present and non-empty after trimming.
+#[must_use]
+pub fn format_version(pkg_version: &str, build_sha: Option<&str>) -> String {
+    match build_sha.map(str::trim).filter(|sha| !sha.is_empty()) {
+        Some(sha) => format!("{pkg_version} ({sha})"),
+        None => pkg_version.to_owned(),
+    }
+}
+
 fn build_command() -> Command {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let version = VERSION
+        .get_or_init(|| {
+            format_version(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("KEEPASSWM_BUILD_SHA"),
+            )
+        })
+        .as_str();
+
     Command::new("keepasswm-server")
-        .version(env!("CARGO_PKG_VERSION"))
+        .version(version)
         .about("Zero-knowledge SSH ForceCommand sync server for KeePassWM")
         .arg(
             Arg::new("data-dir")
@@ -219,5 +239,31 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err_large.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn format_version_handles_present_empty_and_missing_sha() {
+        assert_eq!(format_version("0.1.0", None), "0.1.0");
+        assert_eq!(format_version("0.1.0", Some("")), "0.1.0");
+        assert_eq!(format_version("0.1.0", Some("   \t\n")), "0.1.0");
+        assert_eq!(format_version("0.1.0", Some("5db1385")), "0.1.0 (5db1385)");
+        assert_eq!(
+            format_version("0.1.0", Some("  5db1385  ")),
+            "0.1.0 (5db1385)"
+        );
+    }
+
+    #[test]
+    fn version_flag_renders_formatted_version() {
+        let err = Config::parse_from(["keepasswm-server", "--version"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        let expected = format!(
+            "keepasswm-server {}\n",
+            format_version(
+                env!("CARGO_PKG_VERSION"),
+                option_env!("KEEPASSWM_BUILD_SHA")
+            )
+        );
+        assert_eq!(err.to_string(), expected);
     }
 }

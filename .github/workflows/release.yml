@@ -37,16 +37,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
+          fetch-depth: 0
+          fetch-tags: true
           persist-credentials: false
 
-      - name: Compute release tag and check immutability
+      - name: Determine release channel and check immutability
         id: meta
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
           REF_NAME: ${{ github.ref_name }}
           COMMIT_SHA: ${{ github.sha }}
-          RUN_NUMBER: ${{ github.run_number }}
         run: |
           set -euo pipefail
           if [[ ! "${COMMIT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
@@ -54,48 +55,56 @@ jobs:
             exit 1
           fi
 
+          BASE_VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
+          if [[ ! "${BASE_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid base version in Cargo.toml: ${BASE_VER}"
+            exit 1
+          fi
+
           if [[ "${REF}" == refs/tags/v* ]]; then
+            CHANNEL="stable"
             RELEASE_TAG="${REF_NAME}"
             IS_TAG_PUSH="true"
           elif [[ "${REF}" == "refs/heads/main" ]]; then
-            BASE_VER="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
-            if [[ ! "${BASE_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              echo "::error::Invalid base version in Cargo.toml: ${BASE_VER}"
-              exit 1
-            fi
-            if [[ ! "${RUN_NUMBER}" =~ ^[1-9][0-9]*$ ]]; then
-              echo "::error::Invalid GITHUB_RUN_NUMBER: ${RUN_NUMBER}"
-              exit 1
-            fi
-            RELEASE_TAG="v${BASE_VER}-wm.${RUN_NUMBER}"
+            CANDIDATE_TAG="v${BASE_VER}"
             IS_TAG_PUSH="false"
+            if git rev-parse -q --verify "refs/tags/${CANDIDATE_TAG}" >/dev/null; then
+              CHANNEL="nightly"
+              RELEASE_TAG="nightly"
+            else
+              CHANNEL="stable"
+              RELEASE_TAG="${CANDIDATE_TAG}"
+            fi
           else
             echo "::error::Unsupported ref for release: ${REF}"
             exit 1
           fi
 
-          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9A-Za-z._-]+$ ]] || [[ "${RELEASE_TAG}" == *".."* ]]; then
-            echo "::error::Invalid release tag: ${RELEASE_TAG}"
-            exit 1
-          fi
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            if [[ ! "${RELEASE_TAG}" =~ ^v[0-9A-Za-z._-]+$ ]] || [[ "${RELEASE_TAG}" == *".."* ]]; then
+              echo "::error::Invalid release tag: ${RELEASE_TAG}"
+              exit 1
+            fi
 
-          if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite an immutable stable release."
-            exit 1
-          fi
+            if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite an immutable stable release."
+              exit 1
+            fi
 
-          if [[ "${IS_TAG_PUSH}" == "false" ]] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "::error::Git tag ${RELEASE_TAG} already exists; refusing to publish a conflicting auto-release."
-            exit 1
+            if [[ "${IS_TAG_PUSH}" == "false" ]] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              echo "::error::Git tag ${RELEASE_TAG} already exists; refusing to publish a conflicting stable release."
+              exit 1
+            fi
           fi
 
           SHORT_SHA="${COMMIT_SHA:0:7}"
           {
+            echo "channel=${CHANNEL}"
             echo "tag=${RELEASE_TAG}"
             echo "short_sha=${SHORT_SHA}"
             echo "is_tag_push=${IS_TAG_PUSH}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Publishing release ${RELEASE_TAG} (${SHORT_SHA}) from ${REF}"
+          echo "Publishing ${CHANNEL} release ${RELEASE_TAG} (${SHORT_SHA}) from ${REF}"
 
       - name: Install pinned Rust toolchain and musl targets
         run: |
@@ -108,6 +117,8 @@ jobs:
           key: release-musl-builds
 
       - name: Build static x86_64 and aarch64 musl binaries
+        env:
+          KEEPASSWM_BUILD_SHA: ${{ steps.meta.outputs.short_sha }}
         run: |
           cargo build --release --locked --target x86_64-unknown-linux-musl
           cargo build --release --locked --target aarch64-unknown-linux-musl
@@ -115,6 +126,7 @@ jobs:
       - name: Verify static linkage and create checksummed tarballs
         env:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
         run: |
           set -euo pipefail
           X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-server"
@@ -139,7 +151,12 @@ jobs:
             exit 1
           fi
 
-          "${X86_BIN}" --version
+          VER_OUT="$("${X86_BIN}" --version)"
+          echo "${VER_OUT}"
+          if [[ "${VER_OUT}" != *"(${SHORT_SHA})"* ]]; then
+            echo "::error::Expected --version output to include (${SHORT_SHA}), got: ${VER_OUT}"
+            exit 1
+          fi
 
           mkdir -p dist/x86_64 dist/aarch64
           install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-server
@@ -157,31 +174,91 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ steps.meta.outputs.channel }}
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
           IS_TAG_PUSH: ${{ steps.meta.outputs.is_tag_push }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          X86_TAR="dist/keepasswm-server-${RELEASE_TAG}-linux-x86_64.tar.gz"
-          ARM_TAR="dist/keepasswm-server-${RELEASE_TAG}-linux-aarch64.tar.gz"
+          X86_NAME="keepasswm-server-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          ARM_NAME="keepasswm-server-${RELEASE_TAG}-linux-aarch64.tar.gz"
+          X86_TAR="dist/${X86_NAME}"
+          ARM_TAR="dist/${ARM_NAME}"
 
-          if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite an immutable stable release."
+          if [[ "${CHANNEL}" == "stable" ]]; then
+            if gh release view "${RELEASE_TAG}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              echo "::error::Release ${RELEASE_TAG} already exists; refusing to overwrite an immutable stable release."
+              exit 1
+            fi
+
+            if [[ "${IS_TAG_PUSH}" == "false" ]] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
+              echo "::error::Git tag ${RELEASE_TAG} already exists; refusing to publish a conflicting stable release."
+              exit 1
+            fi
+
+            gh release create "${RELEASE_TAG}" \
+              "${X86_TAR}" \
+              "${ARM_TAR}" \
+              dist/SHA256SUMS \
+              -R "${GITHUB_REPOSITORY}" \
+              --target "${COMMIT_SHA}" \
+              --latest \
+              --title "KeePassWM Server ${RELEASE_TAG}" \
+              --generate-notes
+          elif [[ "${CHANNEL}" == "nightly" ]]; then
+            CHECKSUMS="$(cat dist/SHA256SUMS)"
+            NOTES_FILE="$(mktemp)"
+            trap 'rm -f "${NOTES_FILE}"' EXIT
+
+            {
+              printf 'Automated rolling nightly build from `main` (`%s`).\n\n' "${COMMIT_SHA}"
+              printf '### Quick SSH Update\n```bash\nssh <your-server> '\''sudo keepasswm-server-update --nightly --reconnect'\''\n```\n'
+              printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "${CHECKSUMS}"
+            } > "${NOTES_FILE}"
+
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/nightly" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/nightly" \
+                -f "sha=${COMMIT_SHA}" -F force=true >/dev/null
+            fi
+
+            if gh release view nightly -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+              gh release upload nightly \
+                "${X86_TAR}" \
+                "${ARM_TAR}" \
+                dist/SHA256SUMS \
+                --clobber \
+                -R "${GITHUB_REPOSITORY}"
+
+              gh release view nightly -R "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' | while IFS= read -r asset_name; do
+                case "${asset_name}" in
+                  "" | "${X86_NAME}" | "${ARM_NAME}" | "SHA256SUMS") ;;
+                  *)
+                    gh release delete-asset nightly "${asset_name}" --yes -R "${GITHUB_REPOSITORY}"
+                    ;;
+                esac
+              done
+
+              gh release edit nightly \
+                -R "${GITHUB_REPOSITORY}" \
+                --prerelease \
+                --latest=false \
+                --target "${COMMIT_SHA}" \
+                --title "KeePassWM Server Nightly (${SHORT_SHA})" \
+                --notes-file "${NOTES_FILE}"
+            else
+              gh release create nightly \
+                "${X86_TAR}" \
+                "${ARM_TAR}" \
+                dist/SHA256SUMS \
+                -R "${GITHUB_REPOSITORY}" \
+                --prerelease \
+                --latest=false \
+                --target "${COMMIT_SHA}" \
+                --title "KeePassWM Server Nightly (${SHORT_SHA})" \
+                --notes-file "${NOTES_FILE}"
+            fi
+          else
+            echo "::error::Unsupported release channel: ${CHANNEL}"
             exit 1
           fi
-
-          if [[ "${IS_TAG_PUSH}" == "false" ]] && gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}" >/dev/null 2>&1; then
-            echo "::error::Git tag ${RELEASE_TAG} already exists; refusing to publish a conflicting auto-release."
-            exit 1
-          fi
-
-          gh release create "${RELEASE_TAG}" \
-            "${X86_TAR}" \
-            "${ARM_TAR}" \
-            dist/SHA256SUMS \
-            -R "${GITHUB_REPOSITORY}" \
-            --target "${COMMIT_SHA}" \
-            --latest \
-            --title "KeePassWM Server ${RELEASE_TAG} (${SHORT_SHA})" \
-            --generate-notes
