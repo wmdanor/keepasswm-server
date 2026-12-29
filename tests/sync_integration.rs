@@ -2,7 +2,7 @@
 //! against the compiled `keepasswm-syncd` binary.
 
 use std::collections::BTreeSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use keepasswm_core_sync_protocol::{
-    BodyBytes, ClientRequest, ErrorCode, MAX_HEADER_BYTES, PROTOCOL_VERSION, RequestId,
-    ServerMessage, VaultHash, VaultName, VaultStat, encode_client_request_line,
-    parse_server_message_line,
+    BodyBytes, ClientRequest, ErrorCode, FRAME_PREFIX_LEN, MAX_HEADER_BYTES, PROTOCOL_VERSION,
+    RequestId, ServerMessage, VaultHash, VaultName, VaultStat, decode_frame_prefix,
+    decode_server_message_payload, encode_client_request, encode_frame_prefix,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -53,8 +53,8 @@ impl SyncdClient {
     }
 
     fn send_request(&mut self, req: &ClientRequest) {
-        let line = encode_client_request_line(req).expect("encode request");
-        self.send_raw(&line);
+        let frame = encode_client_request(req).expect("encode request");
+        self.send_raw(&frame);
     }
 
     fn send_put(&mut self, id: u64, vault: &VaultName, expected: Option<VaultHash>, body: &[u8]) {
@@ -64,21 +64,31 @@ impl SyncdClient {
             expected_sha256: expected,
             body_bytes: BodyBytes::new(u64::try_from(body.len()).unwrap()).unwrap(),
         };
-        let mut frame = encode_client_request_line(&req).expect("encode put header");
+        let mut frame = encode_client_request(&req).expect("encode put header");
         frame.extend_from_slice(body);
         self.send_raw(&frame);
     }
 
     fn recv_message(&mut self) -> Option<ServerMessage> {
-        let mut line = Vec::new();
-        let n = self
-            .stdout
-            .read_until(b'\n', &mut line)
-            .expect("read server header line");
-        if n == 0 {
-            return None;
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        let mut filled = 0usize;
+        while filled < FRAME_PREFIX_LEN {
+            let n = self
+                .stdout
+                .read(&mut prefix[filled..])
+                .expect("read server frame prefix");
+            if n == 0 {
+                assert_eq!(filled, 0, "truncated server frame prefix ({filled} bytes)");
+                return None;
+            }
+            filled = filled.saturating_add(n);
         }
-        Some(parse_server_message_line(&line).expect("parse server message"))
+        let header_len = decode_frame_prefix(prefix).expect("valid server frame prefix");
+        let mut payload = vec![0u8; header_len];
+        self.stdout
+            .read_exact(&mut payload)
+            .expect("read server frame payload");
+        Some(decode_server_message_payload(&payload).expect("decode server message"))
     }
 
     fn recv_get_body(&mut self, body_bytes: BodyBytes) -> Vec<u8> {
@@ -92,6 +102,48 @@ impl SyncdClient {
         drop(self.stdin.take());
         self.child.wait().expect("wait keepasswm-syncd")
     }
+}
+
+/// Crafts a raw Protobuf `ClientFrame { id, get: GetRequest { vault } }` bypassing `VaultName`
+/// validation so integration tests can send adversarial vault paths directly on the wire.
+fn raw_get_frame_with_unvalidated_vault(id: u8, vault: &str) -> Vec<u8> {
+    let vault_len = u8::try_from(vault.len()).expect("short test vault name");
+    let mut get_msg = Vec::with_capacity(vault.len().saturating_add(2));
+    get_msg.push(0x0A); // GetRequest.vault (field 1, wire type 2)
+    get_msg.push(vault_len);
+    get_msg.extend_from_slice(vault.as_bytes());
+
+    let get_len = u8::try_from(get_msg.len()).expect("short GetRequest");
+    let mut payload = vec![0x08, id, 0x2A, get_len]; // id (field 1), get (field 5, wire type 2)
+    payload.extend_from_slice(&get_msg);
+
+    let prefix = encode_frame_prefix(payload.len()).expect("valid frame prefix");
+    let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN.saturating_add(payload.len()));
+    frame.extend_from_slice(&prefix);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+/// Crafts a raw Protobuf `ClientFrame { id, put: PutRequest { vault, body_bytes } }` bypassing
+/// `VaultName` validation to verify immediate disconnect without stream desync.
+fn raw_put_frame_with_unvalidated_vault(id: u8, vault: &str, body_bytes: u8) -> Vec<u8> {
+    let vault_len = u8::try_from(vault.len()).expect("short test vault name");
+    let mut put_msg = Vec::with_capacity(vault.len().saturating_add(4));
+    put_msg.push(0x0A); // PutRequest.vault (field 1, wire type 2)
+    put_msg.push(vault_len);
+    put_msg.extend_from_slice(vault.as_bytes());
+    put_msg.push(0x18); // PutRequest.body_bytes (field 3, wire type 0)
+    put_msg.push(body_bytes);
+
+    let put_len = u8::try_from(put_msg.len()).expect("short PutRequest");
+    let mut payload = vec![0x08, id, 0x32, put_len]; // id (field 1), put (field 6, wire type 2)
+    payload.extend_from_slice(&put_msg);
+
+    let prefix = encode_frame_prefix(payload.len()).expect("valid frame prefix");
+    let mut frame = Vec::with_capacity(FRAME_PREFIX_LEN.saturating_add(payload.len()));
+    frame.extend_from_slice(&prefix);
+    frame.extend_from_slice(&payload);
+    frame
 }
 
 impl Drop for SyncdClient {
@@ -561,8 +613,7 @@ fn immutable_backup_rotation_and_path_isolation() {
         "vault..kdbx",
     ] {
         let mut c = SyncdClient::spawn(dir.path(), &[]);
-        let raw = format!("{{\"op\":\"get\",\"id\":1,\"vault\":\"{bad_name}\"}}\n");
-        c.send_raw(raw.as_bytes());
+        c.send_raw(&raw_get_frame_with_unvalidated_vault(1, bad_name));
         let resp = c.recv_message().unwrap();
         assert!(
             matches!(
@@ -636,7 +687,7 @@ fn rejects_invalid_kdbx_oversized_truncated_and_huge_headers() {
 
     // Truncated put body closes cleanly and leaves existing vault & temp dir clean.
     let mut c_trunc = SyncdClient::spawn(dir.path(), &[]);
-    let header = encode_client_request_line(&ClientRequest::Put {
+    let header = encode_client_request(&ClientRequest::Put {
         id: RequestId::new(5),
         vault,
         expected_sha256: Some(h1),
@@ -659,24 +710,6 @@ fn rejects_invalid_kdbx_oversized_truncated_and_huge_headers() {
     assert!(c_trunc.close_and_wait().success());
     assert_eq!(std::fs::read(dir.path().join("safe.kdbx")).unwrap(), v1);
 
-    // Header exceeding MAX_HEADER_BYTES (16 KiB) rejected cleanly without OOM.
-    let mut c_huge = SyncdClient::spawn(dir.path(), &[]);
-    let mut huge_line = vec![b' '; MAX_HEADER_BYTES + 256];
-    huge_line.push(b'\n');
-    let _ = c_huge.stdin.as_mut().unwrap().write_all(&huge_line);
-    let _ = c_huge.stdin.as_mut().unwrap().flush();
-    assert!(matches!(
-        c_huge.recv_message().unwrap(),
-        ServerMessage::Error {
-            id: None,
-            error: ErrorCode::BadRequest,
-            current: None,
-            ..
-        }
-    ));
-    assert_eq!(c_huge.recv_message(), None);
-    assert!(c_huge.close_and_wait().success());
-
     // Zero leftover temp files.
     let leftovers: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -684,6 +717,46 @@ fn rejects_invalid_kdbx_oversized_truncated_and_huge_headers() {
         .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
         .collect();
     assert!(leftovers.is_empty());
+}
+
+#[test]
+fn rejects_malformed_binary_framing_and_oversized_headers() {
+    let dir = TempDir::new().unwrap();
+
+    // Zero length, > MAX_HEADER_BYTES, u32::MAX, truncated prefix, truncated payload,
+    // and invalid Protobuf all return BadRequest and close immediately without OOM.
+    let over_max = u32::try_from(MAX_HEADER_BYTES)
+        .unwrap()
+        .saturating_add(1)
+        .to_be_bytes()
+        .to_vec();
+    let max_u32 = u32::MAX.to_be_bytes().to_vec();
+    let truncated_payload = [0x00, 0x00, 0x00, 0x10, 0x08, 0x01].to_vec();
+    let invalid_protobuf = [0x00, 0x00, 0x00, 0x02, 0xFF, 0xFF].to_vec();
+    for bad_frame in [
+        vec![0x00, 0x00, 0x00, 0x00],
+        over_max,
+        max_u32,
+        vec![0x00, 0x00],
+        truncated_payload,
+        invalid_protobuf,
+    ] {
+        let mut c_bad = SyncdClient::spawn(dir.path(), &[]);
+        let _ = c_bad.stdin.as_mut().unwrap().write_all(&bad_frame);
+        let _ = c_bad.stdin.as_mut().unwrap().flush();
+        drop(c_bad.stdin.take());
+        assert!(matches!(
+            c_bad.recv_message().unwrap(),
+            ServerMessage::Error {
+                id: None,
+                error: ErrorCode::BadRequest,
+                current: None,
+                ..
+            }
+        ));
+        assert_eq!(c_bad.recv_message(), None);
+        assert!(c_bad.close_and_wait().success());
+    }
 }
 
 #[test]
@@ -848,14 +921,10 @@ fn invalid_vault_name_on_put_disconnects_immediately() {
     let dir = TempDir::new().unwrap();
     let mut client = SyncdClient::spawn(dir.path(), &[]);
 
-    let mut payload = Vec::new();
-    payload.extend_from_slice(
-        br#"{"op":"put","id":1,"vault":"../escape.kdbx","expected_sha256":null,"body_bytes":20}"#,
-    );
-    payload.push(b'\n');
+    let mut payload = raw_put_frame_with_unvalidated_vault(1, "../escape.kdbx", 20);
     payload.extend_from_slice(&sample_kdbx(b"12345678"));
     payload.extend_from_slice(
-        &encode_client_request_line(&ClientRequest::Ping {
+        &encode_client_request(&ClientRequest::Ping {
             id: RequestId::new(2),
         })
         .unwrap(),

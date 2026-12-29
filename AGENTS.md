@@ -1,6 +1,6 @@
 # Agent Development Guide
 
-This is **KeePassWM Sync Server** ([`wmdanor/keepasswm-server`](https://github.com/wmdanor/keepasswm-server)), the single-binary, zero-knowledge SSH `ForceCommand` sync server (`keepasswm-syncd`) for [KeePassWM](https://github.com/wmdanor/keepasswm-desktop) (desktop) and [KeePassWM Android](https://github.com/wmdanor/keepasswm-android). Its shared wire protocol (`kpwm-sync-v1`) lives in [`wmdanor/keepasswm-core`](https://github.com/wmdanor/keepasswm-core) (`crates/sync_protocol`).
+This is **KeePassWM Sync Server** ([`wmdanor/keepasswm-server`](https://github.com/wmdanor/keepasswm-server)), the single-binary, zero-knowledge SSH `ForceCommand` sync server (`keepasswm-syncd`) for [KeePassWM](https://github.com/wmdanor/keepasswm-desktop) (desktop) and [KeePassWM Android](https://github.com/wmdanor/keepasswm-android). Its shared length-prefixed Protocol Buffers (`proto3`) wire protocol (`kpwm-sync-v1`, `[4-byte BE len][Protobuf frame][optional raw .kdbx body]`) lives in [`wmdanor/keepasswm-core`](https://github.com/wmdanor/keepasswm-core) (`proto/sync_v1.proto` and `crates/sync_protocol`).
 
 `keepasswm-server` is licensed under GPL-3.0, written in safe Rust (`#![forbid(unsafe_code)]`), and targets static Linux musl binaries (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`).
 
@@ -13,7 +13,7 @@ keepasswm-server/
     cli.rs           CLI options parsing & bounds validation
     storage.rs       Containment, symlink-safe I/O, flock CAS, streaming SHA-256, backup rotation
     watcher.rs       Linux inotify + poll() + shutdown wakeup for sub-second push & heartbeat
-    session.rs       Multiplexed stdin request loop + locked stdout frame writer
+    session.rs       Multiplexed length-delimited Protobuf stdin loop + locked stdout frame writer
     lib.rs           Library exports for integration & real sshd ForceCommand tests
   tests/             Integration, concurrency, push latency, security rejection, and real sshd tests
   docs/              Shared workflow documentation

@@ -38,7 +38,7 @@ fn main() -> ExitCode {
     };
 
     // Clone stdout fd into a standard File wrapped in a 64 KiB BufWriter so binary
-    // .kdbx payloads bypass std::io::Stdout's 1 KiB LineWriter newline scanning.
+    // Protobuf frames and .kdbx payloads bypass std::io::Stdout's 1 KiB LineWriter scanning.
     let stdout_fd = match io::stdout().as_fd().try_clone_to_owned() {
         Ok(fd) => fd,
         Err(err) => {

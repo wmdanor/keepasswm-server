@@ -4,7 +4,7 @@
 //! clients using Ed25519 key auth + strict `known_hosts` verification, and tests `hello`,
 //! `subscribe`, `put`, sub-second `changed` push, `get`, and `conflict` over real SSH.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -13,8 +13,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use keepasswm_core_sync_protocol::{
-    BodyBytes, ClientRequest, ErrorCode, PROTOCOL_VERSION, RequestId, ServerMessage, VaultHash,
-    VaultName, VaultStat, encode_client_request_line, parse_server_message_line,
+    BodyBytes, ClientRequest, ErrorCode, FRAME_PREFIX_LEN, PROTOCOL_VERSION, RequestId,
+    ServerMessage, VaultHash, VaultName, VaultStat, decode_frame_prefix,
+    decode_server_message_payload, encode_client_request,
 };
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -88,9 +89,9 @@ impl SshSyncClient {
     }
 
     fn send_request(&mut self, req: &ClientRequest) {
-        let line = encode_client_request_line(req).expect("encode request");
+        let frame = encode_client_request(req).expect("encode request");
         let stdin = self.stdin.as_mut().expect("ssh stdin open");
-        stdin.write_all(&line).expect("write ssh request");
+        stdin.write_all(&frame).expect("write ssh request");
         stdin.flush().expect("flush ssh stdin");
     }
 
@@ -101,7 +102,7 @@ impl SshSyncClient {
             expected_sha256: expected,
             body_bytes: BodyBytes::new(u64::try_from(body.len()).unwrap()).unwrap(),
         };
-        let mut frame = encode_client_request_line(&req).expect("encode put header");
+        let mut frame = encode_client_request(&req).expect("encode put header");
         frame.extend_from_slice(body);
         let stdin = self.stdin.as_mut().expect("ssh stdin open");
         stdin.write_all(&frame).expect("write ssh put");
@@ -109,13 +110,16 @@ impl SshSyncClient {
     }
 
     fn recv_message(&mut self) -> ServerMessage {
-        let mut line = Vec::new();
-        let n = self
-            .stdout
-            .read_until(b'\n', &mut line)
-            .expect("read ssh response line");
-        assert!(n > 0, "unexpected EOF on ssh session");
-        parse_server_message_line(&line).expect("parse server message")
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        self.stdout
+            .read_exact(&mut prefix)
+            .expect("read ssh response frame prefix");
+        let header_len = decode_frame_prefix(prefix).expect("valid ssh server frame prefix");
+        let mut payload = vec![0u8; header_len];
+        self.stdout
+            .read_exact(&mut payload)
+            .expect("read ssh response frame payload");
+        decode_server_message_payload(&payload).expect("decode server message")
     }
 
     fn recv_get_body(&mut self, body_bytes: BodyBytes) -> Vec<u8> {

@@ -1,12 +1,13 @@
 //! Multiplexed `kpwm-sync-v1` SSH `ForceCommand` session loop and locked frame writer.
 
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use keepasswm_core_sync_protocol::{
-    ClientRequest, ErrorCode, MAX_HEADER_BYTES, PROTOCOL_VERSION, ProtocolError, RequestId,
-    ServerMessage, VaultName, encode_server_message_line, parse_client_request_line,
+    ClientRequest, ErrorCode, FRAME_PREFIX_LEN, PROTOCOL_VERSION, ProtocolError, RequestId,
+    ServerMessage, VaultName, decode_client_request_payload, decode_frame_prefix,
+    encode_server_message,
 };
 
 use crate::storage::{GetSnapshot, PutOutcome, Storage, StorageError, read_retry_intr};
@@ -34,7 +35,7 @@ impl<W: Write> FrameWriter<W> {
     }
 
     fn send_message(&self, msg: &ServerMessage) -> io::Result<()> {
-        let encoded = encode_server_message_line(msg).map_err(|err| {
+        let encoded = encode_server_message(msg).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("failed to encode server message: {err}"),
@@ -53,7 +54,7 @@ impl<W: Write> FrameWriter<W> {
         header: &ServerMessage,
         snapshot: &mut GetSnapshot,
     ) -> io::Result<()> {
-        let encoded = encode_server_message_line(header).map_err(|err| {
+        let encoded = encode_server_message(header).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("failed to encode get header: {err}"),
@@ -96,10 +97,10 @@ impl<W: Write> FrameWriter<W> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum ReadLineOutcome {
+enum ReadFrameOutcome {
     Eof,
-    TooLarge,
-    Line(Vec<u8>),
+    Protocol(ProtocolError),
+    Payload(Vec<u8>),
 }
 
 enum SessionFlow {
@@ -158,7 +159,7 @@ where
     }
 }
 
-fn run_reader_loop<R: BufRead, W: Write>(
+fn run_reader_loop<R: Read, W: Write>(
     reader: &mut R,
     storage: &Storage,
     subscriptions: &Mutex<SubscriptionMap>,
@@ -166,24 +167,24 @@ fn run_reader_loop<R: BufRead, W: Write>(
     control: &WatchControl,
 ) -> io::Result<()> {
     loop {
-        let line = match read_header_line(reader)? {
-            ReadLineOutcome::Eof => return Ok(()),
-            ReadLineOutcome::TooLarge => {
+        let payload = match read_header_frame(reader)? {
+            ReadFrameOutcome::Eof => return Ok(()),
+            ReadFrameOutcome::Protocol(proto_err) => {
                 let _ = send_error(
                     writer,
                     None,
-                    ProtocolError::HeaderTooLarge.to_error_code(),
-                    ProtocolError::HeaderTooLarge.to_string(),
+                    proto_err.to_error_code(),
+                    proto_err.to_string(),
                 );
                 return Ok(());
             }
-            ReadLineOutcome::Line(line) => line,
+            ReadFrameOutcome::Payload(payload) => payload,
         };
 
-        let request = match parse_client_request_line(&line) {
+        let request = match decode_client_request_payload(&payload) {
             Ok(req) => req,
             Err(proto_err) => {
-                // Close immediately to prevent stream desynchronization if this malformed line
+                // Close immediately to prevent stream desynchronization if this malformed frame
                 // was a `put` followed by unread raw binary vault bytes.
                 let _ = send_error(
                     writer,
@@ -202,7 +203,7 @@ fn run_reader_loop<R: BufRead, W: Write>(
     }
 }
 
-fn dispatch_request<R: BufRead, W: Write>(
+fn dispatch_request<R: Read, W: Write>(
     request: ClientRequest,
     reader: &mut R,
     storage: &Storage,
@@ -352,7 +353,7 @@ fn handle_get<W: Write>(
     clippy::too_many_arguments,
     reason = "put dispatch passes parsed wire fields plus shared session handles directly"
 )]
-fn handle_put<R: BufRead, W: Write>(
+fn handle_put<R: Read, W: Write>(
     id: RequestId,
     vault: &VaultName,
     expected_sha256: Option<keepasswm_core_sync_protocol::VaultHash>,
@@ -527,54 +528,55 @@ fn send_error<W: Write>(
     })
 }
 
-/// Reads a single `\n`-terminated header line strictly bounded to [`MAX_HEADER_BYTES`].
-fn read_header_line<R: BufRead>(reader: &mut R) -> io::Result<ReadLineOutcome> {
-    let mut line = Vec::with_capacity(256);
+enum ReadExactOutcome {
+    Complete,
+    CleanEof,
+    Truncated,
+}
 
-    loop {
-        let avail = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<ReadExactOutcome> {
+    let mut filled: usize = 0;
+    while filled < buf.len() {
+        let Some(slice) = buf.get_mut(filled..) else {
+            return Err(io::Error::other("invalid read buffer slice"));
         };
-
-        if avail.is_empty() {
-            if line.is_empty() {
-                return Ok(ReadLineOutcome::Eof);
+        match read_retry_intr(reader, slice)? {
+            0 => {
+                return if filled == 0 {
+                    Ok(ReadExactOutcome::CleanEof)
+                } else {
+                    Ok(ReadExactOutcome::Truncated)
+                };
             }
-            return Ok(ReadLineOutcome::Line(line));
+            n => filled = filled.saturating_add(n),
         }
+    }
+    Ok(ReadExactOutcome::Complete)
+}
 
-        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
-            let take = nl_pos.checked_add(1).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "line length overflow")
-            })?;
-            let new_len = line.len().checked_add(take).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "line length overflow")
-            })?;
-            if new_len > MAX_HEADER_BYTES {
-                reader.consume(take);
-                return Ok(ReadLineOutcome::TooLarge);
-            }
-            let Some(segment) = avail.get(..take) else {
-                return Err(io::Error::other("buffer slice out of bounds"));
-            };
-            line.extend_from_slice(segment);
-            reader.consume(take);
-            return Ok(ReadLineOutcome::Line(line));
+/// Reads a single length-prefixed Protobuf header frame (`[4-byte BE len][payload]`),
+/// validating `1..=MAX_HEADER_BYTES` before allocating the payload buffer.
+fn read_header_frame<R: Read>(reader: &mut R) -> io::Result<ReadFrameOutcome> {
+    let mut prefix = [0u8; FRAME_PREFIX_LEN];
+    match read_exact_or_eof(reader, &mut prefix)? {
+        ReadExactOutcome::CleanEof => return Ok(ReadFrameOutcome::Eof),
+        ReadExactOutcome::Truncated => {
+            return Ok(ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming));
         }
+        ReadExactOutcome::Complete => {}
+    }
 
-        let chunk_len = avail.len();
-        let new_len = line
-            .len()
-            .checked_add(chunk_len)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "line length overflow"))?;
-        if new_len > MAX_HEADER_BYTES {
-            reader.consume(chunk_len);
-            return Ok(ReadLineOutcome::TooLarge);
+    let header_len = match decode_frame_prefix(prefix) {
+        Ok(len) => len,
+        Err(proto_err) => return Ok(ReadFrameOutcome::Protocol(proto_err)),
+    };
+
+    let mut payload = vec![0u8; header_len];
+    match read_exact_or_eof(reader, &mut payload)? {
+        ReadExactOutcome::Complete => Ok(ReadFrameOutcome::Payload(payload)),
+        ReadExactOutcome::CleanEof | ReadExactOutcome::Truncated => {
+            Ok(ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming))
         }
-        line.extend_from_slice(avail);
-        reader.consume(chunk_len);
     }
 }
 
@@ -593,8 +595,8 @@ mod tests {
     use std::io::Cursor;
 
     use keepasswm_core_sync_protocol::{
-        BodyBytes, ClientRequest, ServerMessage, encode_client_request_line,
-        parse_server_message_line,
+        BodyBytes, ClientRequest, MAX_HEADER_BYTES, ServerMessage, decode_server_message,
+        decode_server_message_payload, encode_client_request, encode_frame_prefix,
     };
     use tempfile::TempDir;
 
@@ -625,22 +627,16 @@ mod tests {
         }
     }
 
-    struct ChunkedInterruptBufRead {
+    struct ChunkedInterruptRead {
         interrupted_once: bool,
-        fail_kind: Option<io::ErrorKind>,
+        fail_after_chunks: Option<io::ErrorKind>,
         chunks: Vec<Vec<u8>>,
         index: usize,
         offset: usize,
     }
 
-    impl Read for ChunkedInterruptBufRead {
-        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
-            Ok(0)
-        }
-    }
-
-    impl BufRead for ChunkedInterruptBufRead {
-        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+    impl Read for ChunkedInterruptRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
             if !self.interrupted_once {
                 self.interrupted_once = true;
                 return Err(io::Error::new(
@@ -648,23 +644,36 @@ mod tests {
                     "simulated EINTR",
                 ));
             }
-            if let Some(kind) = self.fail_kind.take() {
-                return Err(io::Error::new(kind, "simulated error"));
-            }
             while self.index < self.chunks.len() {
                 let chunk = &self.chunks[self.index];
                 if self.offset < chunk.len() {
-                    return Ok(&chunk[self.offset..]);
+                    let remaining = &chunk[self.offset..];
+                    let take = remaining.len().min(buf.len());
+                    buf[..take].copy_from_slice(&remaining[..take]);
+                    self.offset = self.offset.saturating_add(take);
+                    return Ok(take);
                 }
                 self.index = self.index.saturating_add(1);
                 self.offset = 0;
             }
-            Ok(&[])
+            if let Some(kind) = self.fail_after_chunks.take() {
+                return Err(io::Error::new(kind, "simulated error"));
+            }
+            Ok(0)
         }
+    }
 
-        fn consume(&mut self, amt: usize) {
-            self.offset = self.offset.saturating_add(amt);
+    fn read_server_frame<R: Read>(reader: &mut R) -> Option<ServerMessage> {
+        let mut prefix = [0u8; FRAME_PREFIX_LEN];
+        match read_exact_or_eof(reader, &mut prefix).unwrap() {
+            ReadExactOutcome::CleanEof => return None,
+            ReadExactOutcome::Truncated => panic!("truncated server frame prefix"),
+            ReadExactOutcome::Complete => {}
         }
+        let len = decode_frame_prefix(prefix).unwrap();
+        let mut payload = vec![0u8; len];
+        reader.read_exact(&mut payload).unwrap();
+        Some(decode_server_message_payload(&payload).unwrap())
     }
 
     fn sample_kdbx(payload: &[u8]) -> Vec<u8> {
@@ -685,20 +694,20 @@ mod tests {
 
         let mut input = Vec::new();
         input.extend(
-            encode_client_request_line(&ClientRequest::Hello {
+            encode_client_request(&ClientRequest::Hello {
                 id: RequestId::new(1),
                 v: PROTOCOL_VERSION,
             })
             .unwrap(),
         );
         input.extend(
-            encode_client_request_line(&ClientRequest::Ping {
+            encode_client_request(&ClientRequest::Ping {
                 id: RequestId::new(2),
             })
             .unwrap(),
         );
         input.extend(
-            encode_client_request_line(&ClientRequest::Put {
+            encode_client_request(&ClientRequest::Put {
                 id: RequestId::new(3),
                 vault: vault.clone(),
                 expected_sha256: None,
@@ -708,7 +717,7 @@ mod tests {
         );
         input.extend(&kdbx);
         input.extend(
-            encode_client_request_line(&ClientRequest::Get {
+            encode_client_request(&ClientRequest::Get {
                 id: RequestId::new(4),
                 vault,
             })
@@ -726,36 +735,28 @@ mod tests {
         .unwrap();
 
         let bytes = output.lock().unwrap().clone();
-        let mut cursor = BufReader::new(Cursor::new(bytes));
+        let mut cursor = Cursor::new(bytes);
 
-        let mut line = Vec::new();
-        cursor.read_until(b'\n', &mut line).unwrap();
         assert!(matches!(
-            parse_server_message_line(&line).unwrap(),
+            read_server_frame(&mut cursor).unwrap(),
             ServerMessage::HelloOk { v: 1, .. }
         ));
 
-        line.clear();
-        cursor.read_until(b'\n', &mut line).unwrap();
         assert_eq!(
-            parse_server_message_line(&line).unwrap(),
+            read_server_frame(&mut cursor).unwrap(),
             ServerMessage::Pong {
                 id: RequestId::new(2)
             }
         );
 
-        line.clear();
-        cursor.read_until(b'\n', &mut line).unwrap();
-        let ServerMessage::StatOk { stat, .. } = parse_server_message_line(&line).unwrap() else {
+        let ServerMessage::StatOk { stat, .. } = read_server_frame(&mut cursor).unwrap() else {
             panic!("expected StatOk");
         };
         assert!(stat.exists());
 
-        line.clear();
-        cursor.read_until(b'\n', &mut line).unwrap();
         let ServerMessage::GetOk {
             sha256, body_bytes, ..
-        } = parse_server_message_line(&line).unwrap()
+        } = read_server_frame(&mut cursor).unwrap()
         else {
             panic!("expected GetOk");
         };
@@ -763,6 +764,7 @@ mod tests {
         let mut body = vec![0u8; usize::try_from(body_bytes.get()).unwrap()];
         cursor.read_exact(&mut body).unwrap();
         assert_eq!(body, kdbx);
+        assert_eq!(read_server_frame(&mut cursor), None);
     }
 
     #[test]
@@ -774,7 +776,7 @@ mod tests {
         let mut input = Vec::new();
         // Put declaring 128 bytes (> server max 64) followed by a ping that MUST NOT be processed.
         input.extend(
-            encode_client_request_line(&ClientRequest::Put {
+            encode_client_request(&ClientRequest::Put {
                 id: RequestId::new(10),
                 vault,
                 expected_sha256: None,
@@ -783,7 +785,7 @@ mod tests {
             .unwrap(),
         );
         input.extend(
-            encode_client_request_line(&ClientRequest::Ping {
+            encode_client_request(&ClientRequest::Ping {
                 id: RequestId::new(11),
             })
             .unwrap(),
@@ -800,7 +802,7 @@ mod tests {
         .unwrap();
 
         let bytes = output.lock().unwrap().clone();
-        let msg = parse_server_message_line(&bytes).unwrap();
+        let msg = decode_server_message(&bytes).unwrap();
         assert!(matches!(
             msg,
             ServerMessage::Error {
@@ -813,67 +815,133 @@ mod tests {
     }
 
     #[test]
-    fn read_header_line_exact_boundaries_and_eintr_handling() {
-        // Exact MAX_HEADER_BYTES across two chunks (first without '\n', second ends at exact 16384).
-        let chunk1 = vec![b'a'; 8_000];
-        let mut chunk2 = vec![b'b'; MAX_HEADER_BYTES - 8_001];
-        chunk2.push(b'\n');
-        let mut reader = ChunkedInterruptBufRead {
+    fn read_header_frame_exact_boundaries_chunking_and_errors() {
+        // Clean EOF at 0 bytes -> Eof.
+        assert_eq!(
+            read_header_frame(&mut Cursor::new(Vec::<u8>::new())).unwrap(),
+            ReadFrameOutcome::Eof
+        );
+
+        // Truncated 1-byte and 3-byte prefixes -> InvalidFraming.
+        assert_eq!(
+            read_header_frame(&mut Cursor::new(vec![0x00])).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming)
+        );
+        assert_eq!(
+            read_header_frame(&mut Cursor::new(vec![0x00, 0x00, 0x00])).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming)
+        );
+
+        // Zero-length prefix -> InvalidFraming.
+        assert_eq!(
+            read_header_frame(&mut Cursor::new(vec![0x00, 0x00, 0x00, 0x00])).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming)
+        );
+
+        // Oversized prefix (> MAX_HEADER_BYTES and u32::MAX) -> HeaderTooLarge without reading body.
+        let over_len = u32::try_from(MAX_HEADER_BYTES).unwrap().saturating_add(1);
+        assert_eq!(
+            read_header_frame(&mut Cursor::new(over_len.to_be_bytes().to_vec())).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::HeaderTooLarge)
+        );
+        assert_eq!(
+            read_header_frame(&mut Cursor::new(u32::MAX.to_be_bytes().to_vec())).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::HeaderTooLarge)
+        );
+
+        // Exact MAX_HEADER_BYTES across chunked prefix + chunked payload with EINTR.
+        let prefix = encode_frame_prefix(MAX_HEADER_BYTES).unwrap();
+        let mut reader = ChunkedInterruptRead {
             interrupted_once: false,
-            fail_kind: None,
-            chunks: vec![chunk1, chunk2],
+            fail_after_chunks: None,
+            chunks: vec![
+                prefix[..1].to_vec(),
+                prefix[1..].to_vec(),
+                vec![0x11; 8_000],
+                vec![0x22; MAX_HEADER_BYTES - 8_000],
+            ],
             index: 0,
             offset: 0,
         };
-        let ReadLineOutcome::Line(exact) = read_header_line(&mut reader).unwrap() else {
-            panic!("exact MAX_HEADER_BYTES line must succeed");
+        let ReadFrameOutcome::Payload(exact) = read_header_frame(&mut reader).unwrap() else {
+            panic!("exact MAX_HEADER_BYTES frame must succeed");
         };
         assert_eq!(exact.len(), MAX_HEADER_BYTES);
+        assert!(exact[..8_000].iter().all(|&b| b == 0x11));
+        assert!(exact[8_000..].iter().all(|&b| b == 0x22));
 
-        // One byte over MAX_HEADER_BYTES WITH newline -> TooLarge.
-        let mut over_with_nl = vec![b'x'; MAX_HEADER_BYTES];
-        over_with_nl.push(b'\n');
+        // Valid prefix followed by immediate EOF (0 payload bytes) -> InvalidFraming.
+        let len10 = encode_frame_prefix(10).unwrap();
         assert_eq!(
-            read_header_line(&mut BufReader::new(Cursor::new(over_with_nl))).unwrap(),
-            ReadLineOutcome::TooLarge
+            read_header_frame(&mut Cursor::new(len10.to_vec())).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming)
         );
 
-        // Multi-chunk line WITHOUT newline exceeding MAX_HEADER_BYTES by 1 byte -> TooLarge.
-        let mut over_no_nl = ChunkedInterruptBufRead {
-            interrupted_once: true,
-            fail_kind: None,
-            chunks: vec![vec![b'x'; MAX_HEADER_BYTES], vec![b'y']],
-            index: 0,
-            offset: 0,
-        };
+        // Valid prefix followed by truncated payload (4 of 10 bytes) -> InvalidFraming.
+        let mut partial = len10.to_vec();
+        partial.extend_from_slice(&[1, 2, 3, 4]);
         assert_eq!(
-            read_header_line(&mut over_no_nl).unwrap(),
-            ReadLineOutcome::TooLarge
+            read_header_frame(&mut Cursor::new(partial)).unwrap(),
+            ReadFrameOutcome::Protocol(ProtocolError::InvalidFraming)
         );
 
-        // Multi-chunk line WITHOUT newline equal to exact MAX_HEADER_BYTES returns Line (not TooLarge).
-        let mut exact_no_nl = ChunkedInterruptBufRead {
+        // Non-Interrupted I/O error during prefix read propagates immediately.
+        let mut failing_prefix = ChunkedInterruptRead {
             interrupted_once: true,
-            fail_kind: None,
-            chunks: vec![vec![b'x'; 8_000], vec![b'y'; MAX_HEADER_BYTES - 8_000]],
-            index: 0,
-            offset: 0,
-        };
-        let ReadLineOutcome::Line(no_nl) = read_header_line(&mut exact_no_nl).unwrap() else {
-            panic!("exact MAX_HEADER_BYTES without newline should return Line for codec rejection");
-        };
-        assert_eq!(no_nl.len(), MAX_HEADER_BYTES);
-
-        // Non-Interrupted I/O error propagates immediately.
-        let mut failing = ChunkedInterruptBufRead {
-            interrupted_once: true,
-            fail_kind: Some(io::ErrorKind::PermissionDenied),
+            fail_after_chunks: Some(io::ErrorKind::PermissionDenied),
             chunks: Vec::new(),
             index: 0,
             offset: 0,
         };
-        let err = read_header_line(&mut failing).unwrap_err();
+        let err = read_header_frame(&mut failing_prefix).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Non-Interrupted I/O error during payload read propagates immediately.
+        let mut failing_payload = ChunkedInterruptRead {
+            interrupted_once: true,
+            fail_after_chunks: Some(io::ErrorKind::PermissionDenied),
+            chunks: vec![encode_frame_prefix(8).unwrap().to_vec(), vec![0xAA; 3]],
+            index: 0,
+            offset: 0,
+        };
+        let err = read_header_frame(&mut failing_payload).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn closes_immediately_on_zero_or_truncated_frame_prefix() {
+        let dir = TempDir::new().unwrap();
+        let storage =
+            Arc::new(Storage::open(dir.path(), 5, BodyBytes::new(1024 * 1024).unwrap()).unwrap());
+
+        // Zero-length prefix followed by a valid Ping that MUST NOT be processed.
+        let mut input = vec![0x00, 0x00, 0x00, 0x00];
+        input.extend(
+            encode_client_request(&ClientRequest::Ping {
+                id: RequestId::new(99),
+            })
+            .unwrap(),
+        );
+        let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+        run_session(
+            &storage,
+            Duration::from_secs(30),
+            Cursor::new(input),
+            SharedVec(Arc::clone(&output)),
+        )
+        .unwrap();
+
+        let bytes = output.lock().unwrap().clone();
+        let msg = decode_server_message(&bytes).unwrap();
+        assert!(matches!(
+            msg,
+            ServerMessage::Error {
+                id: None,
+                error: ErrorCode::BadRequest,
+                current: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -881,7 +949,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let storage =
             Arc::new(Storage::open(dir.path(), 5, BodyBytes::new(1024 * 1024).unwrap()).unwrap());
-        let ping = encode_client_request_line(&ClientRequest::Ping {
+        let ping = encode_client_request(&ClientRequest::Ping {
             id: RequestId::new(1),
         })
         .unwrap();
@@ -914,7 +982,7 @@ mod tests {
         for i in 0..MAX_SUBSCRIPTIONS_PER_SESSION {
             let vault = VaultName::parse(&format!("v{i}.kdbx")).unwrap();
             input.extend(
-                encode_client_request_line(&ClientRequest::Subscribe {
+                encode_client_request(&ClientRequest::Subscribe {
                     id: RequestId::new(u64::try_from(i + 1).unwrap()),
                     vault,
                 })
@@ -923,7 +991,7 @@ mod tests {
         }
         // Re-subscribing to an existing vault at cap must SUCCEED.
         input.extend(
-            encode_client_request_line(&ClientRequest::Subscribe {
+            encode_client_request(&ClientRequest::Subscribe {
                 id: RequestId::new(10_000),
                 vault: VaultName::parse("v0.kdbx").unwrap(),
             })
@@ -931,7 +999,7 @@ mod tests {
         );
         // Subscribing to a brand-new 257th vault must FAIL with BadRequest.
         input.extend(
-            encode_client_request_line(&ClientRequest::Subscribe {
+            encode_client_request(&ClientRequest::Subscribe {
                 id: RequestId::new(10_001),
                 vault: VaultName::parse("overflow.kdbx").unwrap(),
             })
@@ -948,14 +1016,10 @@ mod tests {
         .unwrap();
 
         let bytes = output.lock().unwrap().clone();
-        let mut cursor = BufReader::new(Cursor::new(bytes));
+        let mut cursor = Cursor::new(bytes);
         let mut messages = Vec::new();
-        loop {
-            let mut line = Vec::new();
-            if cursor.read_until(b'\n', &mut line).unwrap() == 0 {
-                break;
-            }
-            messages.push(parse_server_message_line(&line).unwrap());
+        while let Some(msg) = read_server_frame(&mut cursor) {
+            messages.push(msg);
         }
         assert_eq!(messages.len(), MAX_SUBSCRIPTIONS_PER_SESSION + 2);
         assert!(matches!(
