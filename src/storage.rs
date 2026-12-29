@@ -25,7 +25,7 @@ use subtle::ConstantTimeEq;
 pub const BACKUPS_DIR_NAME: &str = ".backups";
 
 /// Lock file name inside `--data-dir` serializing vault reads/writes via `flock`.
-pub const LOCK_FILE_NAME: &str = ".keepasswm-syncd.lock";
+pub const LOCK_FILE_NAME: &str = ".keepasswm-server.lock";
 
 /// Streaming I/O chunk size (64 KiB) to avoid buffering entire vaults in RAM.
 const STREAM_CHUNK_BYTES: usize = 65_536;
@@ -182,7 +182,7 @@ pub struct Storage {
 
 impl Storage {
     /// Opens and validates `data_dir`, rejecting group- or world-writable directories,
-    /// and ensures `.backups/` (`0700`) and `.keepasswm-syncd.lock` (`0600`) exist and
+    /// and ensures `.backups/` (`0700`) and `.keepasswm-server.lock` (`0600`) exist and
     /// are not symlinks.
     ///
     /// # Errors

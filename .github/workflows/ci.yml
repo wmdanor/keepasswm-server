@@ -44,6 +44,9 @@ jobs:
       - name: Run strict Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Check updater script POSIX syntax
+        run: sh -n scripts/keepasswm-server-update.sh
+
       - name: Run static security hygiene checks
         run: ./scripts/dev/security-hygiene.sh
 
@@ -189,9 +192,12 @@ jobs:
           cargo build --release --locked --target aarch64-unknown-linux-musl
 
       - name: Verify static linkage and package build artifacts
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-syncd"
-          ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-syncd"
+          X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-server"
+          ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-server"
 
           file "${X86_BIN}" "${ARM_BIN}"
           for bin in "${X86_BIN}" "${ARM_BIN}"; do
@@ -216,21 +222,24 @@ jobs:
           ls -lh "${X86_BIN}" "${ARM_BIN}"
 
           mkdir -p dist/x86_64 dist/aarch64
-          install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-syncd
-          install -m 0755 "${ARM_BIN}" dist/aarch64/keepasswm-syncd
+          install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-server
+          install -m 0755 "${ARM_BIN}" dist/aarch64/keepasswm-server
           cp README.md LICENSE dist/x86_64/
           cp README.md LICENSE dist/aarch64/
-          tar -C dist/x86_64 -czf dist/keepasswm-syncd-linux-x86_64.tar.gz keepasswm-syncd README.md LICENSE
-          tar -C dist/aarch64 -czf dist/keepasswm-syncd-linux-aarch64.tar.gz keepasswm-syncd README.md LICENSE
-          (cd dist && sha256sum keepasswm-syncd-linux-x86_64.tar.gz keepasswm-syncd-linux-aarch64.tar.gz > SHA256SUMS)
+          tar -C dist/x86_64 -czf dist/keepasswm-server-linux-x86_64.tar.gz keepasswm-server README.md LICENSE
+          tar -C dist/aarch64 -czf dist/keepasswm-server-linux-aarch64.tar.gz keepasswm-server README.md LICENSE
+          (cd dist && sha256sum keepasswm-server-linux-x86_64.tar.gz keepasswm-server-linux-aarch64.tar.gz > SHA256SUMS)
+          printf 'pr_number=%s\nhead_sha=%s\n' "${PR_NUMBER}" "${HEAD_SHA}" > dist/metadata.txt
           cat dist/SHA256SUMS
 
       - name: Upload static musl build artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: keepasswm-syncd-musl-binaries
+          name: keepasswm-server-musl-binaries
           path: |
-            dist/keepasswm-syncd-linux-x86_64.tar.gz
-            dist/keepasswm-syncd-linux-aarch64.tar.gz
+            dist/keepasswm-server-linux-x86_64.tar.gz
+            dist/keepasswm-server-linux-aarch64.tar.gz
             dist/SHA256SUMS
+            dist/metadata.txt
+          if-no-files-found: error
           retention-days: 14

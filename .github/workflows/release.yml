@@ -45,8 +45,8 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-syncd"
-          ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-syncd"
+          X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-server"
+          ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-server"
 
           file "${X86_BIN}" "${ARM_BIN}"
           for bin in "${X86_BIN}" "${ARM_BIN}"; do
@@ -70,15 +70,15 @@ jobs:
           "${X86_BIN}" --version
 
           mkdir -p dist/x86_64 dist/aarch64
-          install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-syncd
-          install -m 0755 "${ARM_BIN}" dist/aarch64/keepasswm-syncd
+          install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-server
+          install -m 0755 "${ARM_BIN}" dist/aarch64/keepasswm-server
           cp README.md LICENSE dist/x86_64/
           cp README.md LICENSE dist/aarch64/
 
-          X86_TAR="keepasswm-syncd-${RELEASE_TAG}-linux-x86_64.tar.gz"
-          ARM_TAR="keepasswm-syncd-${RELEASE_TAG}-linux-aarch64.tar.gz"
-          tar -C dist/x86_64 -czf "dist/${X86_TAR}" keepasswm-syncd README.md LICENSE
-          tar -C dist/aarch64 -czf "dist/${ARM_TAR}" keepasswm-syncd README.md LICENSE
+          X86_TAR="keepasswm-server-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          ARM_TAR="keepasswm-server-${RELEASE_TAG}-linux-aarch64.tar.gz"
+          tar -C dist/x86_64 -czf "dist/${X86_TAR}" keepasswm-server README.md LICENSE
+          tar -C dist/aarch64 -czf "dist/${ARM_TAR}" keepasswm-server README.md LICENSE
           (cd dist && sha256sum "${X86_TAR}" "${ARM_TAR}" > SHA256SUMS)
           cat dist/SHA256SUMS
 
@@ -87,11 +87,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          X86_TAR="dist/keepasswm-syncd-${RELEASE_TAG}-linux-x86_64.tar.gz"
-          ARM_TAR="dist/keepasswm-syncd-${RELEASE_TAG}-linux-aarch64.tar.gz"
+          X86_TAR="dist/keepasswm-server-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          ARM_TAR="dist/keepasswm-server-${RELEASE_TAG}-linux-aarch64.tar.gz"
           gh release create "${RELEASE_TAG}" \
             "${X86_TAR}" \
             "${ARM_TAR}" \
             dist/SHA256SUMS \
-            --title "keepasswm-syncd ${RELEASE_TAG}" \
+            --title "keepasswm-server ${RELEASE_TAG}" \
             --generate-notes

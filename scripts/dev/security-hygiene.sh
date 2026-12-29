@@ -187,7 +187,7 @@ for rs_path in sorted(pathlib.Path("src").rglob("*.rs")):
     for lineno, line in enumerate(content.splitlines(), start=1):
         code = line.split("//", 1)[0]
         if re.search(r"\bunsafe\s*(\{|fn\b|impl\b|trait\b)", code):
-            fail(f"{rs_path}:{lineno}: unsafe Rust code is forbidden in keepasswm-syncd")
+            fail(f"{rs_path}:{lineno}: unsafe Rust code is forbidden in keepasswm-server")
 
 # 3. Single storage choke point invariant: only `src/storage.rs` may perform direct vault/lock/backup FS I/O.
 forbidden_fs_outside_storage = re.compile(

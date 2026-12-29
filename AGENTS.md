@@ -1,6 +1,6 @@
 # Agent Development Guide
 
-This is **KeePassWM Sync Server** ([`wmdanor/keepasswm-server`](https://github.com/wmdanor/keepasswm-server)), the single-binary, zero-knowledge SSH `ForceCommand` sync server (`keepasswm-syncd`) for [KeePassWM](https://github.com/wmdanor/keepasswm-desktop) (desktop) and [KeePassWM Android](https://github.com/wmdanor/keepasswm-android). Its shared length-prefixed Protocol Buffers (`proto3`) wire protocol (`kpwm-sync-v1`, `[4-byte BE len][Protobuf frame][optional raw .kdbx body]`) lives in [`wmdanor/keepasswm-core`](https://github.com/wmdanor/keepasswm-core) (`proto/sync_v1.proto` and `crates/sync_protocol`).
+This is **KeePassWM Sync Server** ([`wmdanor/keepasswm-server`](https://github.com/wmdanor/keepasswm-server)), the single-binary, zero-knowledge SSH `ForceCommand` sync server (`keepasswm-server`) for [KeePassWM](https://github.com/wmdanor/keepasswm-desktop) (desktop) and [KeePassWM Android](https://github.com/wmdanor/keepasswm-android). Its shared length-prefixed Protocol Buffers (`proto3`) wire protocol (`kpwm-sync-v1`, `[4-byte BE len][Protobuf frame][optional raw .kdbx body]`) lives in [`wmdanor/keepasswm-core`](https://github.com/wmdanor/keepasswm-core) (`proto/sync_v1.proto` and `crates/sync_protocol`).
 
 `keepasswm-server` is licensed under GPL-3.0, written in safe Rust (`#![forbid(unsafe_code)]`), and targets static Linux musl binaries (`x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl`).
 

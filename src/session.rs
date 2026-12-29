@@ -14,7 +14,7 @@ use crate::storage::{GetSnapshot, PutOutcome, Storage, StorageError, read_retry_
 use crate::watcher::{SubscriptionMap, VaultSubscription, VaultWatcher, WatchControl};
 
 /// Server implementation identifier advertised in `HelloOk.server_version`.
-pub const SERVER_VERSION: &str = concat!("keepasswm-syncd/", env!("CARGO_PKG_VERSION"));
+pub const SERVER_VERSION: &str = concat!("keepasswm-server/", env!("CARGO_PKG_VERSION"));
 
 /// Maximum concurrent vault subscriptions allowed in a single session.
 pub const MAX_SUBSCRIPTIONS_PER_SESSION: usize = 256;

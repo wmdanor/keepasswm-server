@@ -1,4 +1,4 @@
-//! `keepasswm-syncd` — zero-knowledge SSH `ForceCommand` sync server for `KeePassWM`.
+//! `keepasswm-server` — zero-knowledge SSH `ForceCommand` sync server for `KeePassWM`.
 
 #![forbid(unsafe_code)]
 
