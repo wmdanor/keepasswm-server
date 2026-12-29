@@ -55,6 +55,8 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 
 ## Updating over SSH (Headless Servers)
 
+Every merge to `main` automatically builds and publishes a versioned stable GitHub Release tagged `v0.1.0-wm.<N>` (marked `Latest`, matching KeePassWM Desktop and Android; manual `v*` SemVer tags are also supported), so `sudo keepasswm-server-update` always pulls the latest merged build.
+
 `scripts/keepasswm-server-update.sh` provides a non-interactive POSIX shell updater that downloads official static musl tarballs over HTTPS (TLS 1.2+), verifies `SHA256SUMS` strictly against the expected filename, checks `--version` before swapping, saves the previous binary to `/usr/local/bin/keepasswm-server.prev`, and performs an atomic same-filesystem replace.
 
 ### One-Time Updater Install
@@ -80,8 +82,8 @@ ssh homeserver 'sudo keepasswm-server-update --reconnect'
 # Dry-run check without changing anything on disk
 ssh homeserver 'sudo keepasswm-server-update --check'
 
-# Pin an exact stable release tag
-ssh homeserver 'sudo keepasswm-server-update v0.1.0'
+# Pin an exact stable release tag (e.g. v0.1.0-wm.12 or v0.1.0)
+ssh homeserver 'sudo keepasswm-server-update v0.1.0-wm.12'
 
 # Install a PR preview prerelease build (e.g. PR #2) for pre-merge testing
 ssh homeserver 'sudo keepasswm-server-update --pr 2 --reconnect'
