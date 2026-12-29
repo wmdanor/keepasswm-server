@@ -933,3 +933,79 @@ fn non_regular_install_or_prev_paths_rejected() {
         "no staged rollback file should leak inside directory"
     );
 }
+
+#[test]
+fn auto_release_wm_tag_works_end_to_end() {
+    let tar_wm12 = build_tarball_from_bytes(&fake_server_script("0.1.0"));
+    let tar_wm13 = build_tarball_from_bytes(&fake_server_script("0.1.0 (wm.13)"));
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/releases/latest".to_owned(),
+        RouteResponse::Redirect("/releases/tag/v0.1.0-wm.12".to_owned()),
+    );
+    add_release_routes(&mut routes, "v0.1.0-wm.12", &tar_wm12, None);
+    add_release_routes(&mut routes, "v0.1.0-wm.13", &tar_wm13, None);
+    let server = MockReleaseServer::start(routes);
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+
+    // 1. Fresh install via /releases/latest resolving to auto-release tag v0.1.0-wm.12.
+    let latest_out = run_updater(&install_path, Some(&server.base_url), &[], &[]);
+    assert!(
+        latest_out.status.success(),
+        "latest auto-release install failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&latest_out.stdout),
+        String::from_utf8_lossy(&latest_out.stderr)
+    );
+    let latest_stdout = String::from_utf8_lossy(&latest_out.stdout);
+    assert!(
+        latest_stdout.contains("not installed -> keepasswm-server 0.1.0 (v0.1.0-wm.12"),
+        "unexpected stdout: {latest_stdout}"
+    );
+
+    // 2. Explicit pinned auto-release tag is idempotent when already installed.
+    let pinned_same = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["v0.1.0-wm.12"],
+        &[],
+    );
+    assert!(pinned_same.status.success());
+    assert!(
+        String::from_utf8_lossy(&pinned_same.stdout).contains("Already up to date"),
+        "expected Already up to date for pinned v0.1.0-wm.12"
+    );
+
+    // 3. Dry-run --check and explicit upgrade to newer auto-release tag v0.1.0-wm.13.
+    let check_next = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["--check", "v0.1.0-wm.13"],
+        &[],
+    );
+    assert!(check_next.status.success());
+    assert!(String::from_utf8_lossy(&check_next.stdout).contains("Status:    update available"));
+
+    let upgrade_next = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["v0.1.0-wm.13"],
+        &[],
+    );
+    assert!(
+        upgrade_next.status.success(),
+        "pinned v0.1.0-wm.13 upgrade failed: {}",
+        String::from_utf8_lossy(&upgrade_next.stderr)
+    );
+    let ver = Command::new(&install_path)
+        .arg("--version")
+        .output()
+        .expect("run upgraded binary");
+    assert!(ver.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        "keepasswm-server 0.1.0 (wm.13)"
+    );
+}
