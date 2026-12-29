@@ -60,11 +60,12 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 ### One-Time Updater Install
 
 ```bash
-curl -fsSL --proto '=https' --tlsv1.2 \
+tmp_updater="$(mktemp)"
+curl -q -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
   https://raw.githubusercontent.com/wmdanor/keepasswm-server/main/scripts/keepasswm-server-update.sh \
-  -o /tmp/keepasswm-server-update.sh
-sudo install -m 0755 -o root -g root /tmp/keepasswm-server-update.sh /usr/local/bin/keepasswm-server-update
-rm -f /tmp/keepasswm-server-update.sh
+  -o "$tmp_updater"
+sudo install -m 0755 -o root -g root "$tmp_updater" /usr/local/bin/keepasswm-server-update
+rm -f "$tmp_updater"
 ```
 
 ### Non-Interactive SSH Update Commands
@@ -102,7 +103,7 @@ For non-interactive SSH updates without a `sudo` password prompt, create `/etc/s
     /usr/local/bin/keepasswm-server-update --rollback --reconnect
 ```
 
-If you also want passwordless `--pr <N>` or pinned-tag updates over SSH, you can use `/usr/local/bin/keepasswm-server-update *` instead — as defense in depth, `keepasswm-server-update` automatically refuses `--base-url`, `--install-path`, and `--allow-insecure-test-http` whenever invoked via `sudo`. Ensure `/usr/local/bin/keepasswm-server-update` is owned by `root:root` with mode `0755` so only root can modify it.
+If you also want passwordless `--pr <N>` or pinned-tag updates over SSH, allow both bare and parameterized invocations (`/usr/local/bin/keepasswm-server-update "", /usr/local/bin/keepasswm-server-update *`) — as defense in depth, `keepasswm-server-update` automatically passes `curl -q`, clears caller TLS/curl config env vars, and refuses `--base-url`, `--install-path`, and `--allow-insecure-test-http` whenever invoked via `sudo`/`doas`/`pkexec`. Ensure `/usr/local/bin/keepasswm-server-update` is owned by `root:root` with mode `0755` so only root can modify it.
 
 ## CLI Options
 

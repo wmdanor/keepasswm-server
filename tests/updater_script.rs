@@ -239,7 +239,9 @@ fn run_updater(
         .env_remove("SUDO_UID")
         .env_remove("SUDO_USER")
         .env_remove("SUDO_GID")
-        .env_remove("SUDO_COMMAND");
+        .env_remove("SUDO_COMMAND")
+        .env_remove("DOAS_USER")
+        .env_remove("PKEXEC_UID");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -648,23 +650,36 @@ fn https_required_by_default_and_sudo_overrides_blocked() {
     assert!(!remote_http.status.success());
     assert!(String::from_utf8_lossy(&remote_http.stderr).contains("loopback hosts"));
 
-    // Under sudo (SUDO_USER set), test/path/URL override flags are refused.
-    for flag_args in [
-        vec!["--base-url", "https://example.com/releases"],
-        vec!["--install-path", "/tmp/evil"],
-        vec!["--allow-insecure-test-http"],
+    // Under sudo/doas/pkexec, test/path/URL override flags are refused.
+    for (env_key, env_val) in [
+        ("SUDO_USER", "admin"),
+        ("DOAS_USER", "admin"),
+        ("PKEXEC_UID", "1000"),
     ] {
-        let out = Command::new("sh")
-            .arg(updater_script_path())
-            .args(&flag_args)
-            .env("SUDO_USER", "admin")
-            .output()
-            .expect("run updater with SUDO_USER");
-        assert!(
-            !out.status.success(),
-            "sudo override should be blocked for {flag_args:?}"
-        );
-        assert!(String::from_utf8_lossy(&out.stderr).contains("disabled when invoked via sudo"));
+        for flag_args in [
+            vec!["--base-url", "https://example.com/releases"],
+            vec!["--install-path", "/tmp/evil"],
+            vec!["--allow-insecure-test-http"],
+        ] {
+            let out = Command::new("sh")
+                .arg(updater_script_path())
+                .args(&flag_args)
+                .env_remove("SUDO_UID")
+                .env_remove("SUDO_USER")
+                .env_remove("DOAS_USER")
+                .env_remove("PKEXEC_UID")
+                .env(env_key, env_val)
+                .output()
+                .expect("run updater under privilege elevation");
+            assert!(
+                !out.status.success(),
+                "{env_key} override should be blocked for {flag_args:?}"
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("disabled when invoked via sudo/doas/pkexec")
+            );
+        }
     }
 }
 
@@ -783,5 +798,138 @@ fn reconnect_signals_running_keepasswm_server_after_swap() {
         status.signal(),
         Some(15),
         "expected SIGTERM (15), got {status:?}"
+    );
+}
+
+#[test]
+fn curlrc_in_home_is_ignored() {
+    let tar_v020 = build_tarball_from_bytes(&fake_server_script("0.2.0"));
+    let mut routes = BTreeMap::new();
+    add_release_routes(&mut routes, "v0.2.0", &tar_v020, None);
+    let server = MockReleaseServer::start(routes);
+
+    let fake_home = TempDir::new().expect("fake home");
+    let marker = fake_home.path().join("curlrc-was-loaded");
+    // If curl loads .curlrc, `--proxy` to an unreachable port + `--output` marker breaks the run.
+    let curlrc = format!(
+        "proxy = \"http://127.0.0.1:1\"\noutput = \"{}\"\n",
+        marker.display()
+    );
+    fs::write(fake_home.path().join(".curlrc"), curlrc).expect("write .curlrc");
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+
+    let home_str = fake_home.path().to_str().expect("utf8 home path");
+    let out = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["v0.2.0"],
+        &[("HOME", home_str), ("CURL_HOME", home_str)],
+    );
+    assert!(
+        out.status.success(),
+        "updater should ignore .curlrc via curl -q: stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        ".curlrc output directive must never take effect"
+    );
+    assert!(install_path.is_file());
+}
+
+#[test]
+fn check_dry_run_does_not_execute_downloaded_binary() {
+    let probe_dir = TempDir::new().expect("probe dir");
+    let marker = probe_dir.path().join("executed-during-check");
+    let script = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'keepasswm-server 0.9.0\\n'\n",
+        marker.display()
+    )
+    .into_bytes();
+    let tar_probe = build_tarball_from_bytes(&script);
+
+    let mut routes = BTreeMap::new();
+    add_release_routes(&mut routes, "v0.9.0", &tar_probe, None);
+    let server = MockReleaseServer::start(routes);
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+
+    let out = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["--check", "v0.9.0"],
+        &[],
+    );
+    assert!(
+        out.status.success(),
+        "--check failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !marker.exists(),
+        "--check dry-run must never execute the downloaded binary"
+    );
+    assert!(!install_path.exists());
+}
+
+#[test]
+fn non_regular_install_or_prev_paths_rejected() {
+    let tar_v010 = build_tarball_from_bytes(&fake_server_script("0.1.0"));
+    let tar_v020 = build_tarball_from_bytes(&fake_server_script("0.2.0"));
+    let mut routes = BTreeMap::new();
+    add_release_routes(&mut routes, "v0.1.0", &tar_v010, None);
+    add_release_routes(&mut routes, "v0.2.0", &tar_v020, None);
+    let server = MockReleaseServer::start(routes);
+
+    // 1. Directory at .prev must cause upgrade to fail cleanly without touching installed binary.
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+    let prev_path = install_dir.path().join("keepasswm-server.prev");
+
+    assert!(
+        run_updater(&install_path, Some(&server.base_url), &["v0.1.0"], &[])
+            .status
+            .success()
+    );
+    let v010_bytes = fs::read(&install_path).expect("read v0.1.0");
+    fs::create_dir(&prev_path).expect("create dir at .prev");
+
+    let upgrade_out = run_updater(&install_path, Some(&server.base_url), &["v0.2.0"], &[]);
+    assert!(!upgrade_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&upgrade_out.stderr)
+            .contains("Existing backup path is not a regular file")
+    );
+    assert_eq!(fs::read(&install_path).expect("read after"), v010_bytes);
+    assert!(
+        fs::read_dir(&prev_path)
+            .expect("read .prev dir")
+            .next()
+            .is_none(),
+        "no temp files should be moved into .prev directory"
+    );
+
+    // 2. Directory at install_path must cause --rollback to fail cleanly with zero temp files inside.
+    let rb_dir = TempDir::new().expect("rollback dir");
+    let rb_install = rb_dir.path().join("keepasswm-server");
+    let rb_prev = rb_dir.path().join("keepasswm-server.prev");
+    fs::create_dir(&rb_install).expect("create dir at install_path");
+    fs::write(&rb_prev, fake_server_script("0.1.0")).expect("write .prev");
+    fs::set_permissions(&rb_prev, fs::Permissions::from_mode(0o755)).expect("chmod .prev");
+
+    let rb_out = run_updater(&rb_install, None, &["--rollback"], &[]);
+    assert!(!rb_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&rb_out.stderr).contains("Existing path is not a regular file")
+    );
+    assert!(
+        fs::read_dir(&rb_install)
+            .expect("read install dir")
+            .next()
+            .is_none(),
+        "no staged rollback file should leak inside directory"
     );
 }

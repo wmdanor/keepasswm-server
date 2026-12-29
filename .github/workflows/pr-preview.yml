@@ -249,10 +249,10 @@ jobs:
           PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
           if [ "$PR_STATE" != "open" ]; then
             if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-              gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY"
+              gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
             fi
             if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
-              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true
             fi
-            echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); deleted temporary preview ${PR_TAG}."
+            echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); ensured temporary preview ${PR_TAG} is deleted."
           fi

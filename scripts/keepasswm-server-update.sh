@@ -22,6 +22,15 @@ TMPDIR_WORK=""
 PREV_STAGE=""
 NEW_STAGE=""
 
+is_privileged_elevation() {
+    [ -n "${SUDO_UID:-}${SUDO_USER:-}${DOAS_USER:-}${PKEXEC_UID:-}" ]
+}
+
+# Clear caller-influenced TLS/config overrides when invoked via sudo/doas/pkexec.
+if is_privileged_elevation; then
+    unset CURL_HOME XDG_CONFIG_HOME CURL_CA_BUNDLE SSL_CERT_FILE SSL_CERT_DIR
+fi
+
 cleanup() {
     if [ -n "$PREV_STAGE" ]; then
         rm -f -- "$PREV_STAGE" 2>/dev/null || true
@@ -113,7 +122,7 @@ validate_install_path() {
         *) die "Invalid --install-path '${val}': must be an absolute path" ;;
     esac
     case "$val" in
-        / | */ | */.. | */../*)
+        / | */ | */. | */./* | */.. | */..*)
             die "Invalid --install-path '${val}': must be a canonical file path"
             ;;
     esac
@@ -144,8 +153,9 @@ validate_base_url() {
 }
 
 run_curl() {
+    # `-q` MUST be the very first argument so curl ignores any caller ~/.curlrc.
     if [ "$ALLOW_INSECURE_HTTP" -eq 1 ]; then
-        curl -fsSL \
+        curl -q -fsSL \
             --proto '=http,https' \
             --proto-redir '=http,https' \
             --max-redirs 5 \
@@ -153,7 +163,7 @@ run_curl() {
             --max-time 120 \
             "$@"
     else
-        curl -fsSL \
+        curl -q -fsSL \
             --proto '=https' \
             --proto-redir '=https' \
             --tlsv1.2 \
@@ -174,6 +184,9 @@ check_required_tools() {
             die "Required tool not found in PATH: ${tool}"
         fi
     done
+    if [ "$RECONNECT" -eq 1 ] && ! command -v readlink >/dev/null 2>&1; then
+        die "Required tool not found in PATH: readlink"
+    fi
 }
 
 detect_platform() {
@@ -280,32 +293,42 @@ while [ "$#" -gt 0 ]; do
                 ;;
             --install-path)
                 [ "$#" -ge 2 ] || die "--install-path requires a path argument"
-                [ -z "${SUDO_UID:-}${SUDO_USER:-}" ] || die "--install-path is disabled when invoked via sudo"
+                if is_privileged_elevation; then
+                    die "--install-path is disabled when invoked via sudo/doas/pkexec"
+                fi
                 INSTALL_PATH="$2"
                 shift 2
                 continue
                 ;;
             --install-path=*)
-                [ -z "${SUDO_UID:-}${SUDO_USER:-}" ] || die "--install-path is disabled when invoked via sudo"
+                if is_privileged_elevation; then
+                    die "--install-path is disabled when invoked via sudo/doas/pkexec"
+                fi
                 INSTALL_PATH="${1#--install-path=}"
                 shift
                 continue
                 ;;
             --base-url)
                 [ "$#" -ge 2 ] || die "--base-url requires a URL argument"
-                [ -z "${SUDO_UID:-}${SUDO_USER:-}" ] || die "--base-url is disabled when invoked via sudo"
+                if is_privileged_elevation; then
+                    die "--base-url is disabled when invoked via sudo/doas/pkexec"
+                fi
                 BASE_URL="$2"
                 shift 2
                 continue
                 ;;
             --base-url=*)
-                [ -z "${SUDO_UID:-}${SUDO_USER:-}" ] || die "--base-url is disabled when invoked via sudo"
+                if is_privileged_elevation; then
+                    die "--base-url is disabled when invoked via sudo/doas/pkexec"
+                fi
                 BASE_URL="${1#--base-url=}"
                 shift
                 continue
                 ;;
             --allow-insecure-test-http)
-                [ -z "${SUDO_UID:-}${SUDO_USER:-}" ] || die "--allow-insecure-test-http is disabled when invoked via sudo"
+                if is_privileged_elevation; then
+                    die "--allow-insecure-test-http is disabled when invoked via sudo/doas/pkexec"
+                fi
                 ALLOW_INSECURE_HTTP=1
                 shift
                 continue
@@ -361,8 +384,14 @@ if [ "$ROLLBACK" -eq 1 ]; then
     for tool in sha256sum mktemp awk; do
         command -v "$tool" >/dev/null 2>&1 || die "Required tool not found in PATH: ${tool}"
     done
+    if [ "$RECONNECT" -eq 1 ] && ! command -v readlink >/dev/null 2>&1; then
+        die "Required tool not found in PATH: readlink"
+    fi
     [ ! -L "$PREV_PATH" ] || die "Refusing to operate on symlink backup: ${PREV_PATH}"
     [ -f "$PREV_PATH" ] || die "No backup binary found at ${PREV_PATH}"
+    if [ -e "$INSTALL_PATH" ]; then
+        [ -f "$INSTALL_PATH" ] || die "Existing path is not a regular file: ${INSTALL_PATH}"
+    fi
 
     prev_version="$(verify_binary_version "$PREV_PATH")"
     prev_sha="$(sha256sum "$PREV_PATH" | awk '{print $1}')"
@@ -424,13 +453,15 @@ run_curl -o "${TMPDIR_WORK}/SHA256SUMS" -- "${DOWNLOAD_BASE}/SHA256SUMS" \
 run_curl -o "${TMPDIR_WORK}/${TARBALL_NAME}" -- "${DOWNLOAD_BASE}/${TARBALL_NAME}" \
     || die "Failed to download ${DOWNLOAD_BASE}/${TARBALL_NAME}"
 
-# Strictly match the exact expected tarball filename in SHA256SUMS (fail closed on missing or duplicate entries).
+# Strictly match the exact expected tarball filename in SHA256SUMS (portable across mawk/gawk/BusyBox awk).
 expected_hash="$(LC_ALL=C awk -v target="$TARBALL_NAME" '
     {
         sub(/\r$/, "")
-        if ($0 ~ /^[0-9a-fA-F]{64} [ *]/ && substr($0, 67) == target) {
+        h = substr($0, 1, 64)
+        sep = substr($0, 65, 2)
+        if (length(h) == 64 && h ~ /^[0-9a-fA-F]+$/ && (sep == "  " || sep == " *") && substr($0, 67) == target) {
             count++
-            hash = tolower(substr($0, 1, 64))
+            hash = tolower(h)
         }
     }
     END {
@@ -449,7 +480,7 @@ if ! (cd "$TMPDIR_WORK" && sha256sum -c expected.sha256 >/dev/null 2>&1); then
     die "SHA-256 verification failed for ${TARBALL_NAME}"
 fi
 
-# Inspect tarball members and extract ONLY the exact keepasswm-server binary entry.
+# Inspect tarball members and verify the unique keepasswm-server entry is a regular file before extracting.
 tar_list="$(tar -tzf "${TMPDIR_WORK}/${TARBALL_NAME}")" \
     || die "Failed to read tarball ${TARBALL_NAME}"
 bin_member="$(printf '%s\n' "$tar_list" | LC_ALL=C awk -v bin="$BIN_NAME" '
@@ -468,16 +499,21 @@ if [ -z "$bin_member" ]; then
     die "Tarball ${TARBALL_NAME} does not contain a unique '${BIN_NAME}' entry"
 fi
 
+tar_meta="$(tar -tvzf "${TMPDIR_WORK}/${TARBALL_NAME}" "$bin_member")" \
+    || die "Failed to inspect tarball entry ${bin_member}"
+case "$tar_meta" in
+    -*) ;;
+    *) die "Refusing non-regular tarball entry for ${bin_member}" ;;
+esac
+
 mkdir -p "${TMPDIR_WORK}/extract"
-tar -xzf "${TMPDIR_WORK}/${TARBALL_NAME}" -C "${TMPDIR_WORK}/extract" "$bin_member"
+tar -xzof "${TMPDIR_WORK}/${TARBALL_NAME}" -C "${TMPDIR_WORK}/extract" "$bin_member"
 
 extracted_bin="${TMPDIR_WORK}/extract/${BIN_NAME}"
 if [ -L "$extracted_bin" ] || [ ! -f "$extracted_bin" ] || [ ! -s "$extracted_bin" ]; then
     die "Extracted ${BIN_NAME} is missing, empty, or not a regular file"
 fi
-chmod 0755 "$extracted_bin"
 
-new_version="$(verify_binary_version "$extracted_bin")"
 new_bin_sha="$(sha256sum "$extracted_bin" | awk '{print $1}')"
 
 old_bin_sha=""
@@ -494,8 +530,8 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
     else
         printf 'Installed: not installed\n'
     fi
-    printf 'Target:    %s (%s, %s, sha256:%s)\n' \
-        "$new_version" "$TARGET_TAG" "$ARCH" "$(short_sha "$new_bin_sha")"
+    printf 'Target:    %s (%s, sha256:%s)\n' \
+        "$TARGET_TAG" "$ARCH" "$(short_sha "$new_bin_sha")"
     if [ -n "$old_bin_sha" ] && [ "$old_bin_sha" = "$new_bin_sha" ]; then
         printf 'Status:    already up to date\n'
     else
@@ -510,9 +546,19 @@ if [ -n "$old_bin_sha" ] && [ "$old_bin_sha" = "$new_bin_sha" ] && [ "$FORCE" -e
     exit 0
 fi
 
+# Stage the new binary on the target filesystem and verify --version BEFORE touching
+# $INSTALL_PATH or $PREV_PATH (also works when /tmp is mounted noexec).
+NEW_STAGE="$(mktemp "${INSTALL_DIR}/.${INSTALL_BASE}.new.XXXXXX")"
+cat "$extracted_bin" > "$NEW_STAGE"
+chmod 0755 "$NEW_STAGE"
+new_version="$(verify_binary_version "$NEW_STAGE")"
+
 # Atomic same-filesystem backup and swap.
 if [ -e "$INSTALL_PATH" ]; then
     [ ! -L "$PREV_PATH" ] || die "Refusing to overwrite symlink backup: ${PREV_PATH}"
+    if [ -e "$PREV_PATH" ]; then
+        [ -f "$PREV_PATH" ] || die "Existing backup path is not a regular file: ${PREV_PATH}"
+    fi
     PREV_STAGE="$(mktemp "${INSTALL_DIR}/.${INSTALL_BASE}.prev.XXXXXX")"
     cat "$INSTALL_PATH" > "$PREV_STAGE"
     chmod 0755 "$PREV_STAGE"
@@ -520,9 +566,6 @@ if [ -e "$INSTALL_PATH" ]; then
     PREV_STAGE=""
 fi
 
-NEW_STAGE="$(mktemp "${INSTALL_DIR}/.${INSTALL_BASE}.new.XXXXXX")"
-cat "$extracted_bin" > "$NEW_STAGE"
-chmod 0755 "$NEW_STAGE"
 mv -f "$NEW_STAGE" "$INSTALL_PATH"
 NEW_STAGE=""
 
