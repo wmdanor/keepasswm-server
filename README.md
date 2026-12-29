@@ -66,7 +66,7 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 
 ## Protocol
 
-`keepasswm-syncd` speaks the line-framed `kpwm-sync-v1` protocol defined in [`wmdanor/keepasswm-core`](https://github.com/wmdanor/keepasswm-core) (`crates/sync_protocol`).
+`keepasswm-syncd` speaks the length-prefixed Protocol Buffers (`proto3`) `kpwm-sync-v1` protocol (`[4-byte big-endian u32 header length][Protobuf frame][optional exact raw .kdbx body]`) defined in [`wmdanor/keepasswm-core`](https://github.com/wmdanor/keepasswm-core) (`proto/sync_v1.proto` and `crates/sync_protocol`).
 
 ## Companion Repositories
 
