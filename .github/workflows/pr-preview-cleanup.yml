@@ -1,0 +1,67 @@
+name: "Cleanup PR Preview Release"
+
+# Deletes the temporary `pr-<N>` prerelease and tag when a pull request is closed
+# or merged. Runs from trusted `main` via `pull_request_target`, never checks out
+# any PR code, and verifies the PR originated from this repository before deleting.
+on:
+  pull_request_target:
+    types: [closed]
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: pr-preview-cleanup-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cleanup-pr-preview:
+    name: Delete Temporary PR Preview Release
+    if: github.repository == 'wmdanor/keepasswm-server'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: read
+    steps:
+      - name: Delete pr-<N> prerelease and tag for closed same-repo PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number: ${PR_NUMBER}"
+            exit 1
+          fi
+
+          PR_JSON="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          PR_STATE="$(jq -r '.state // empty' <<<"$PR_JSON")"
+          HEAD_REPO="$(jq -r '.head.repo.full_name // empty' <<<"$PR_JSON")"
+
+          if [ "$PR_STATE" != "closed" ]; then
+            echo "::notice::PR #${PR_NUMBER} is not closed (${PR_STATE}); skipping cleanup."
+            exit 0
+          fi
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "::notice::PR #${PR_NUMBER} is from an external repository; skipping cleanup."
+            exit 0
+          fi
+
+          PR_TAG="pr-${PR_NUMBER}"
+          if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+            echo "Deleted temporary PR preview release and tag ${PR_TAG}."
+          else
+            echo "No temporary PR preview release found for ${PR_TAG}."
+          fi
+
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true
+            echo "Deleted lingering tag ${PR_TAG}."
+          fi

@@ -1,4 +1,4 @@
-//! Command-line configuration for `keepasswm-syncd`.
+//! Command-line configuration for `keepasswm-server`.
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -104,7 +104,7 @@ impl Config {
 }
 
 fn build_command() -> Command {
-    Command::new("keepasswm-syncd")
+    Command::new("keepasswm-server")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Zero-knowledge SSH ForceCommand sync server for KeePassWM")
         .arg(
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn defaults_are_applied() {
-        let cfg = Config::parse_from(["keepasswm-syncd", "--data-dir", "/tmp/vaults"]).unwrap();
+        let cfg = Config::parse_from(["keepasswm-server", "--data-dir", "/tmp/vaults"]).unwrap();
         assert_eq!(cfg.data_dir, PathBuf::from("/tmp/vaults"));
         assert_eq!(cfg.keep_backups, DEFAULT_KEEP_BACKUPS);
         assert_eq!(cfg.max_vault_bytes, BodyBytes::MAX);
@@ -163,9 +163,9 @@ mod tests {
     #[test]
     fn custom_valid_options_parse() {
         let cfg = Config::parse_from([
-            "keepasswm-syncd",
+            "keepasswm-server",
             "--data-dir",
-            "/var/lib/keepasswm-sync",
+            "/var/lib/keepasswm-server",
             "--keep-backups",
             "0",
             "--max-vault-bytes",
@@ -181,14 +181,14 @@ mod tests {
 
     #[test]
     fn rejects_missing_data_dir() {
-        let err = Config::parse_from(["keepasswm-syncd"]).unwrap_err();
+        let err = Config::parse_from(["keepasswm-server"]).unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
     }
 
     #[test]
     fn rejects_zero_heartbeat() {
         let err = Config::parse_from([
-            "keepasswm-syncd",
+            "keepasswm-server",
             "--data-dir",
             "/tmp",
             "--heartbeat-secs",
@@ -201,7 +201,7 @@ mod tests {
     #[test]
     fn rejects_undersized_and_oversized_max_vault_bytes() {
         let err_small = Config::parse_from([
-            "keepasswm-syncd",
+            "keepasswm-server",
             "--data-dir",
             "/tmp",
             "--max-vault-bytes",
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(err_small.kind(), clap::error::ErrorKind::ValueValidation);
 
         let err_large = Config::parse_from([
-            "keepasswm-syncd",
+            "keepasswm-server",
             "--data-dir",
             "/tmp",
             "--max-vault-bytes",

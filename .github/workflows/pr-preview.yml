@@ -1,0 +1,258 @@
+name: "PR Preview Release"
+
+# Publishes checksummed static Linux musl tarballs built by "CI" as a temporary
+# GitHub prerelease tagged `pr-<N>` so the server updater can test open PRs:
+#   ssh <your-server> 'sudo keepasswm-server-update --pr <N> --reconnect'
+#
+# Security boundary:
+#   - `ci.yml` runs untrusted PR builds with strictly `permissions: contents: read`.
+#   - `workflow_run` always executes this workflow definition from the default branch
+#     (`main`), never checks out PR code, never executes any downloaded artifact binary,
+#     and only publishes same-repo open PRs matching the exact latest PR head SHA.
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: pr-preview-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish-pr-preview:
+    name: Publish PR Preview Binaries
+    if: >-
+      github.repository == 'wmdanor/keepasswm-server' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.path == '.github/workflows/ci.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Resolve open pull request at exact HEAD SHA
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid HEAD SHA: ${HEAD_SHA}"
+            exit 1
+          fi
+
+          PR_JSON="$(gh api -X GET "repos/${GITHUB_REPOSITORY}/pulls" \
+            -f state=open -f base=main -f "head=${GITHUB_REPOSITORY_OWNER}:${HEAD_BRANCH}" \
+            | jq -c --arg sha "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" \
+              '[.[] | select(.head.sha == $sha and .head.repo.full_name == $repo)] | .[0] // empty')"
+
+          if [ -z "$PR_JSON" ]; then
+            echo "::notice::No open same-repo PR targeting main has HEAD ${HEAD_SHA}; skipping preview publish."
+            exit 0
+          fi
+
+          PR_NUMBER="$(jq -r '.number' <<<"$PR_JSON")"
+          if [[ ! "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid PR number: ${PR_NUMBER}"
+            exit 1
+          fi
+
+          PR_TITLE="$(jq -r '.title | gsub("[\\r\\n]+"; " ")' <<<"$PR_JSON")"
+          {
+            echo "number=${PR_NUMBER}"
+            echo "tag=pr-${PR_NUMBER}"
+            echo "title=${PR_TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download static musl build artifact
+        if: steps.pr.outputs.number != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: keepasswm-server-musl-binaries
+          path: ${{ runner.temp }}/preview-in
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+
+      - name: Verify tarballs, static linkage, and build PR preview assets
+        if: steps.pr.outputs.number != ''
+        env:
+          PR_TAG: ${{ steps.pr.outputs.tag }}
+          IN_DIR: ${{ runner.temp }}/preview-in
+          OUT_DIR: ${{ runner.temp }}/preview-out
+        run: |
+          set -euo pipefail
+          mkdir -p "$OUT_DIR"
+
+          for f in keepasswm-server-linux-x86_64.tar.gz keepasswm-server-linux-aarch64.tar.gz SHA256SUMS; do
+            if [ ! -f "${IN_DIR}/${f}" ] || [ -L "${IN_DIR}/${f}" ]; then
+              echo "::error::Missing or invalid artifact file: ${f}"
+              exit 1
+            fi
+          done
+
+          # Verify downloaded artifact integrity before inspecting tarballs.
+          (cd "$IN_DIR" && sha256sum -c SHA256SUMS)
+
+          for arch in x86_64 aarch64; do
+            src_tar="${IN_DIR}/keepasswm-server-linux-${arch}.tar.gz"
+            dst_tar="${OUT_DIR}/keepasswm-server-${PR_TAG}-linux-${arch}.tar.gz"
+
+            # Verify archive contains only expected top-level regular entries and no links.
+            entries="$(tar -tzf "$src_tar")"
+            while IFS= read -r entry; do
+              case "$entry" in
+                keepasswm-server | README.md | LICENSE) ;;
+                *)
+                  echo "::error::Unexpected tar entry in ${src_tar}: ${entry}"
+                  exit 1
+                  ;;
+              esac
+            done <<<"$entries"
+            if ! grep -Fxq "keepasswm-server" <<<"$entries"; then
+              echo "::error::Missing keepasswm-server binary in ${src_tar}"
+              exit 1
+            fi
+            if tar -tvzf "$src_tar" | grep -Eq '^[lhcbdp]'; then
+              echo "::error::Non-regular tar entry found in ${src_tar}"
+              exit 1
+            fi
+
+            # Inspect ELF headers without ever executing the downloaded PR binary.
+            inspect_dir="$(mktemp -d)"
+            tar -xzf "$src_tar" -C "$inspect_dir" keepasswm-server
+            bin_file="${inspect_dir}/keepasswm-server"
+            if [ ! -f "$bin_file" ] || [ -L "$bin_file" ]; then
+              echo "::error::Extracted keepasswm-server is not a regular file"
+              rm -rf "$inspect_dir"
+              exit 1
+            fi
+            file "$bin_file" | grep -q "static"
+            if readelf -l "$bin_file" | grep -q "INTERP"; then
+              echo "::error::${arch} binary has a dynamic PT_INTERP loader"
+              rm -rf "$inspect_dir"
+              exit 1
+            fi
+            if readelf -d "$bin_file" 2>/dev/null | grep -q "(NEEDED)"; then
+              echo "::error::${arch} binary has dynamic NEEDED shared libraries"
+              rm -rf "$inspect_dir"
+              exit 1
+            fi
+            rm -rf "$inspect_dir"
+
+            cp "$src_tar" "$dst_tar"
+          done
+
+          (
+            cd "$OUT_DIR"
+            sha256sum \
+              "keepasswm-server-${PR_TAG}-linux-x86_64.tar.gz" \
+              "keepasswm-server-${PR_TAG}-linux-aarch64.tar.gz" \
+              > SHA256SUMS
+          )
+          cat "${OUT_DIR}/SHA256SUMS"
+
+      - name: Publish PR preview prerelease and update sticky PR comment
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          PR_TAG: ${{ steps.pr.outputs.tag }}
+          PR_TITLE: ${{ steps.pr.outputs.title }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          OUT_DIR: ${{ runner.temp }}/preview-out
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${HEAD_SHA:0:7}"
+          X86_NAME="keepasswm-server-${PR_TAG}-linux-x86_64.tar.gz"
+          ARM_NAME="keepasswm-server-${PR_TAG}-linux-aarch64.tar.gz"
+          X86_TAR="${OUT_DIR}/${X86_NAME}"
+          ARM_TAR="${OUT_DIR}/${ARM_NAME}"
+          SUMS_FILE="${OUT_DIR}/SHA256SUMS"
+          CHECKSUMS="$(cat "$SUMS_FILE")"
+
+          X86_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${X86_NAME}"
+          ARM_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/${ARM_NAME}"
+          SUMS_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${PR_TAG}/SHA256SUMS"
+
+          NOTES_FILE="$(mktemp)"
+          COMMENT_FILE="$(mktemp)"
+          trap 'rm -f "$NOTES_FILE" "$COMMENT_FILE"' EXIT
+
+          {
+            printf 'Temporary static Linux musl preview binaries for PR #%s (automatically deleted when this PR is merged or closed).\n\n' "$PR_NUMBER"
+            printf '**PR Title:** %s\n' "$PR_TITLE"
+            printf '**Commit:** `%s`\n' "$HEAD_SHA"
+            printf '\n### Quick SSH Update\n```bash\nssh <your-server> '\''sudo keepasswm-server-update --pr %s --reconnect'\''\n```\n' "$PR_NUMBER"
+            printf '\n### SHA-256 Checksums\n```text\n%s\n```\n' "$CHECKSUMS"
+          } > "$NOTES_FILE"
+
+          if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Move existing tag ref to the newest PR HEAD commit and replace all assets.
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" \
+                -f "sha=${HEAD_SHA}" -F force=true >/dev/null
+            fi
+            gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' | while IFS= read -r old_name; do
+              [ -n "$old_name" ] && gh release delete-asset "$PR_TAG" "$old_name" --yes -R "$GITHUB_REPOSITORY"
+            done
+            gh release upload "$PR_TAG" "$X86_TAR" "$ARM_TAR" "$SUMS_FILE" --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$PR_TAG" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target "$HEAD_SHA" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --notes-file "$NOTES_FILE"
+          else
+            gh release create "$PR_TAG" "$X86_TAR" "$ARM_TAR" "$SUMS_FILE" -R "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --latest=false \
+              --target "$HEAD_SHA" \
+              --title "PR #${PR_NUMBER} Preview (${SHORT_SHA})" \
+              --notes-file "$NOTES_FILE"
+          fi
+
+          {
+            printf '<!-- pr-preview-binary -->\n'
+            printf '## PR Preview Binaries (`%s`)\n' "$PR_TAG"
+            printf 'Built from commit `%s`:\n\n' "$HEAD_SHA"
+            printf '```bash\nssh <your-server> '\''sudo keepasswm-server-update --pr %s --reconnect'\''\n```\n\n' "$PR_NUMBER"
+            printf -- '- **x86_64 (static musl):** [`%s`](%s)\n' "$X86_NAME" "$X86_URL"
+            printf -- '- **aarch64 (static musl):** [`%s`](%s)\n' "$ARM_NAME" "$ARM_URL"
+            printf -- '- **Checksums:** [`SHA256SUMS`](%s)\n\n' "$SUMS_URL"
+            printf '<details>\n<summary>SHA-256 Checksums</summary>\n\n```text\n%s\n```\n</details>\n\n' "$CHECKSUMS"
+            printf '_This temporary preview prerelease (`%s`) updates on each green CI run and is automatically deleted when the PR is merged or closed._\n' "$PR_TAG"
+          } > "$COMMENT_FILE"
+
+          EXISTING_COMMENT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- pr-preview-binary -->"))) | .id' | head -n 1 || true)"
+
+          if [ -n "$EXISTING_COMMENT_ID" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${EXISTING_COMMENT_ID}" \
+              -F "body=@${COMMENT_FILE}" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" -R "$GITHUB_REPOSITORY" --body-file "$COMMENT_FILE"
+          fi
+
+          # Guard against the race where the PR closed while this workflow was running.
+          PR_STATE="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .state)"
+          if [ "$PR_STATE" != "open" ]; then
+            if gh release view "$PR_TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release delete "$PR_TAG" --yes --cleanup-tag -R "$GITHUB_REPOSITORY" || true
+            fi
+            if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${PR_TAG}" >/dev/null 2>&1; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${PR_TAG}" >/dev/null || true
+            fi
+            echo "::notice::PR #${PR_NUMBER} is no longer open (${PR_STATE}); ensured temporary preview ${PR_TAG} is deleted."
+          fi

@@ -20,7 +20,7 @@ use keepasswm_core_sync_protocol::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const BIN_PATH: &str = env!("CARGO_BIN_EXE_keepasswm-syncd");
+const BIN_PATH: &str = env!("CARGO_BIN_EXE_keepasswm-server");
 const SSHD_PATH: &str = "/usr/sbin/sshd";
 
 struct EphemeralSshd {

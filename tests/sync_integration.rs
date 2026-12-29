@@ -1,5 +1,5 @@
 //! End-to-end integration, concurrency, push-latency, backup-rotation, and security tests
-//! against the compiled `keepasswm-syncd` binary.
+//! against the compiled `keepasswm-server` binary.
 
 use std::collections::BTreeSet;
 use std::io::{BufReader, Read, Write};
@@ -18,15 +18,15 @@ use keepasswm_core_sync_protocol::{
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-const BIN_PATH: &str = env!("CARGO_BIN_EXE_keepasswm-syncd");
+const BIN_PATH: &str = env!("CARGO_BIN_EXE_keepasswm-server");
 
-struct SyncdClient {
+struct ServerClient {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
 }
 
-impl SyncdClient {
+impl ServerClient {
     fn spawn(data_dir: &Path, extra_args: &[&str]) -> Self {
         let mut cmd = Command::new(BIN_PATH);
         cmd.arg("--data-dir")
@@ -36,7 +36,7 @@ impl SyncdClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().expect("spawn keepasswm-syncd");
+        let mut child = cmd.spawn().expect("spawn keepasswm-server");
         let stdin = child.stdin.take().expect("child stdin");
         let stdout = BufReader::new(child.stdout.take().expect("child stdout"));
         Self {
@@ -100,7 +100,7 @@ impl SyncdClient {
 
     fn close_and_wait(mut self) -> std::process::ExitStatus {
         drop(self.stdin.take());
-        self.child.wait().expect("wait keepasswm-syncd")
+        self.child.wait().expect("wait keepasswm-server")
     }
 }
 
@@ -146,7 +146,7 @@ fn raw_put_frame_with_unvalidated_vault(id: u8, vault: &str, body_bytes: u8) -> 
     frame
 }
 
-impl Drop for SyncdClient {
+impl Drop for ServerClient {
     fn drop(&mut self) {
         drop(self.stdin.take());
         let _ = self.child.kill();
@@ -170,7 +170,7 @@ fn sha256_hash(bytes: &[u8]) -> VaultHash {
 #[test]
 fn hello_version_negotiation_and_ping() {
     let dir = TempDir::new().unwrap();
-    let mut client = SyncdClient::spawn(dir.path(), &[]);
+    let mut client = ServerClient::spawn(dir.path(), &[]);
 
     // Unsupported version fails gracefully while keeping session alive.
     client.send_request(&ClientRequest::Hello {
@@ -218,7 +218,7 @@ fn hello_version_negotiation_and_ping() {
 #[test]
 fn crud_cas_and_conflict_flow() {
     let dir = TempDir::new().unwrap();
-    let mut client = SyncdClient::spawn(dir.path(), &["--keep-backups", "5"]);
+    let mut client = ServerClient::spawn(dir.path(), &["--keep-backups", "5"]);
     let vault = VaultName::parse("personal.kdbx").unwrap();
 
     // Missing vault stat & get.
@@ -315,7 +315,7 @@ fn concurrent_eight_writers_cas_stress() {
     let vault = VaultName::parse("race.kdbx").unwrap();
 
     // Seed initial version.
-    let mut seeder = SyncdClient::spawn(dir.path(), &["--keep-backups", "50"]);
+    let mut seeder = ServerClient::spawn(dir.path(), &["--keep-backups", "50"]);
     let v0 = sample_kdbx(b"round-0-seed");
     seeder.send_put(1, &vault, None, &v0);
     let ServerMessage::StatOk {
@@ -339,7 +339,7 @@ fn concurrent_eight_writers_cas_stress() {
             let barrier_clone = Arc::clone(&barrier);
 
             handles.push(thread::spawn(move || {
-                let mut client = SyncdClient::spawn(&dir_path, &["--keep-backups", "50"]);
+                let mut client = ServerClient::spawn(&dir_path, &["--keep-backups", "50"]);
                 // Handshake first so the process is fully initialized before the race barrier.
                 client.send_request(&ClientRequest::Hello {
                     id: RequestId::new(1),
@@ -430,8 +430,8 @@ fn subsecond_cross_process_push_and_unsubscribe() {
     let dir = TempDir::new().unwrap();
     let vault = VaultName::parse("shared.kdbx").unwrap();
 
-    let mut sub_client = SyncdClient::spawn(dir.path(), &["--heartbeat-secs", "2"]);
-    let mut pub_client = SyncdClient::spawn(dir.path(), &["--heartbeat-secs", "2"]);
+    let mut sub_client = ServerClient::spawn(dir.path(), &["--heartbeat-secs", "2"]);
+    let mut pub_client = ServerClient::spawn(dir.path(), &["--heartbeat-secs", "2"]);
 
     // Subscriber subscribes before vault exists.
     sub_client.send_request(&ClientRequest::Subscribe {
@@ -537,7 +537,7 @@ fn heartbeat_emitted_on_subscribed_session() {
     let dir = TempDir::new().unwrap();
     let vault = VaultName::parse("hb.kdbx").unwrap();
 
-    let mut client = SyncdClient::spawn(dir.path(), &["--heartbeat-secs", "1"]);
+    let mut client = ServerClient::spawn(dir.path(), &["--heartbeat-secs", "1"]);
     client.send_request(&ClientRequest::Subscribe {
         id: RequestId::new(1),
         vault,
@@ -568,7 +568,7 @@ fn immutable_backup_rotation_and_path_isolation() {
     let dir = TempDir::new().unwrap();
     let vault = VaultName::parse("vault.kdbx").unwrap();
 
-    let mut client = SyncdClient::spawn(dir.path(), &["--keep-backups", "4"]);
+    let mut client = ServerClient::spawn(dir.path(), &["--keep-backups", "4"]);
     let mut prev_hash = None;
     let mut version_hashes = Vec::new();
 
@@ -608,11 +608,11 @@ fn immutable_backup_rotation_and_path_isolation() {
     for bad_name in [
         ".backups/vault.kdbx",
         "../vault.kdbx",
-        ".keepasswm-syncd.lock",
+        ".keepasswm-server.lock",
         "sub/vault.kdbx",
         "vault..kdbx",
     ] {
-        let mut c = SyncdClient::spawn(dir.path(), &[]);
+        let mut c = ServerClient::spawn(dir.path(), &[]);
         c.send_raw(&raw_get_frame_with_unvalidated_vault(1, bad_name));
         let resp = c.recv_message().unwrap();
         assert!(
@@ -641,7 +641,7 @@ fn rejects_invalid_kdbx_oversized_truncated_and_huge_headers() {
     // Seed valid vault.
     let v1 = sample_kdbx(b"known-good-v1");
     let h1 = sha256_hash(&v1);
-    let mut c = SyncdClient::spawn(dir.path(), &["--max-vault-bytes", "128"]);
+    let mut c = ServerClient::spawn(dir.path(), &["--max-vault-bytes", "128"]);
     c.send_put(1, &vault, None, &v1);
     assert!(matches!(
         c.recv_message().unwrap(),
@@ -686,7 +686,7 @@ fn rejects_invalid_kdbx_oversized_truncated_and_huge_headers() {
     assert!(c.close_and_wait().success());
 
     // Truncated put body closes cleanly and leaves existing vault & temp dir clean.
-    let mut c_trunc = SyncdClient::spawn(dir.path(), &[]);
+    let mut c_trunc = ServerClient::spawn(dir.path(), &[]);
     let header = encode_client_request(&ClientRequest::Put {
         id: RequestId::new(5),
         vault,
@@ -741,7 +741,7 @@ fn rejects_malformed_binary_framing_and_oversized_headers() {
         truncated_payload,
         invalid_protobuf,
     ] {
-        let mut c_bad = SyncdClient::spawn(dir.path(), &[]);
+        let mut c_bad = ServerClient::spawn(dir.path(), &[]);
         let _ = c_bad.stdin.as_mut().unwrap().write_all(&bad_frame);
         let _ = c_bad.stdin.as_mut().unwrap().flush();
         drop(c_bad.stdin.take());
@@ -770,7 +770,7 @@ fn rejects_symlinks_and_unsafe_startup_directories() {
     symlink(&outside_file, dir.path().join("evil.kdbx")).unwrap();
     let evil = VaultName::parse("evil.kdbx").unwrap();
 
-    let mut c_sym = SyncdClient::spawn(dir.path(), &[]);
+    let mut c_sym = ServerClient::spawn(dir.path(), &[]);
     c_sym.send_request(&ClientRequest::Stat {
         id: RequestId::new(20),
         vault: evil.clone(),
@@ -834,7 +834,7 @@ fn rejects_symlinks_and_unsafe_startup_directories() {
     let bad_lock_dir = TempDir::new().unwrap();
     symlink(
         &outside_file,
-        bad_lock_dir.path().join(".keepasswm-syncd.lock"),
+        bad_lock_dir.path().join(".keepasswm-server.lock"),
     )
     .unwrap();
     let sym_lock_status = Command::new(BIN_PATH)
@@ -871,7 +871,7 @@ fn rejects_fifo_and_directory_at_vault_path_without_blocking() {
     .unwrap();
     std::fs::create_dir(dir.path().join("folder.kdbx")).unwrap();
 
-    let mut client = SyncdClient::spawn(dir.path(), &[]);
+    let mut client = ServerClient::spawn(dir.path(), &[]);
     for (idx, raw_name) in ["pipe.kdbx", "folder.kdbx"].into_iter().enumerate() {
         let vault = VaultName::parse(raw_name).unwrap();
         let base_id = u64::try_from(idx * 10 + 1).unwrap();
@@ -919,7 +919,7 @@ fn rejects_fifo_and_directory_at_vault_path_without_blocking() {
 #[test]
 fn invalid_vault_name_on_put_disconnects_immediately() {
     let dir = TempDir::new().unwrap();
-    let mut client = SyncdClient::spawn(dir.path(), &[]);
+    let mut client = ServerClient::spawn(dir.path(), &[]);
 
     let mut payload = raw_put_frame_with_unvalidated_vault(1, "../escape.kdbx", 20);
     payload.extend_from_slice(&sample_kdbx(b"12345678"));
@@ -963,7 +963,7 @@ fn multichunk_get_with_newlines_and_concurrent_push_stays_framed() {
     let big_bytes = sample_kdbx(&body_data);
     let big_hash = sha256_hash(&big_bytes);
 
-    let mut client_a = SyncdClient::spawn(dir.path(), &["--heartbeat-secs", "1"]);
+    let mut client_a = ServerClient::spawn(dir.path(), &["--heartbeat-secs", "1"]);
     client_a.send_put(1, &big_vault, None, &big_bytes);
     assert!(matches!(
         client_a.recv_message().unwrap(),
@@ -985,7 +985,7 @@ fn multichunk_get_with_newlines_and_concurrent_push_stays_framed() {
     let dir_clone = dir.path().to_path_buf();
     let other_clone = other_vault.clone();
     let writer_thread = thread::spawn(move || {
-        let mut pub_client = SyncdClient::spawn(&dir_clone, &[]);
+        let mut pub_client = ServerClient::spawn(&dir_clone, &[]);
         let mut prev = None;
         for i in 0..5u8 {
             let bytes = sample_kdbx(&[b'u', i]);

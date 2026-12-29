@@ -1,4 +1,4 @@
-//! Binary entry point for `keepasswm-syncd`.
+//! Binary entry point for `keepasswm-server`.
 
 #![forbid(unsafe_code)]
 
@@ -8,9 +8,9 @@ use std::os::fd::AsFd;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use keepasswm_syncd::cli::Config;
-use keepasswm_syncd::session::run_session;
-use keepasswm_syncd::storage::Storage;
+use keepasswm_server::cli::Config;
+use keepasswm_server::session::run_session;
+use keepasswm_server::storage::Storage;
 
 fn main() -> ExitCode {
     let config = match Config::parse_env() {
@@ -32,7 +32,7 @@ fn main() -> ExitCode {
     ) {
         Ok(store) => Arc::new(store),
         Err(err) => {
-            eprintln!("keepasswm-syncd: startup error: {err}");
+            eprintln!("keepasswm-server: startup error: {err}");
             return ExitCode::FAILURE;
         }
     };
@@ -42,14 +42,14 @@ fn main() -> ExitCode {
     let stdout_fd = match io::stdout().as_fd().try_clone_to_owned() {
         Ok(fd) => fd,
         Err(err) => {
-            eprintln!("keepasswm-syncd: stdout error: {err}");
+            eprintln!("keepasswm-server: stdout error: {err}");
             return ExitCode::FAILURE;
         }
     };
     let output = BufWriter::with_capacity(65_536, File::from(stdout_fd));
 
     if let Err(err) = run_session(&storage, config.heartbeat_interval, io::stdin(), output) {
-        eprintln!("keepasswm-syncd: session error: {err}");
+        eprintln!("keepasswm-server: session error: {err}");
         return ExitCode::FAILURE;
     }
 
