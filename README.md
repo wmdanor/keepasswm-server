@@ -8,7 +8,7 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 - **No daemon, no open WAN ports, no TLS certificates:** OpenSSH launches `keepasswm-server` on demand via `ForceCommand` over your home LAN or WireGuard VPN using SSH public-key authentication.
 - **Atomic compare-and-swap (`put`):** Uploads stream directly to a `0600` temporary file (refusing symlinks), acquire an exclusive `flock`, verify `expected_sha256` against the current vault, `fsync`, and atomically `rename`. Concurrent writers never overwrite each other — a conflict returns the current vault metadata so the client merges locally and retries.
 - **Sub-second cross-device push:** Linux `inotify` watches the data directory and delivers `changed` events over open SSH sessions as soon as another device saves a vault, with periodic `heartbeat` frames to keep connections healthy.
-- **Immutable encrypted backups:** Every successful overwrite archives the previous encrypted `.kdbx` under `.backups/<vault>/` (retaining the newest 50 copies by default). Backup paths are never reachable through the sync protocol.
+- **Immutable encrypted backups:** Every successful overwrite archives the previous encrypted `.kdbx` under `.backups/<vault>.d/` (retaining the newest 50 copies by default). Backup paths are never reachable through the sync protocol.
 
 ## Quick Setup (Home Linux Server over LAN or WireGuard)
 
