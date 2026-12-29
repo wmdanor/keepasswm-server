@@ -1,0 +1,97 @@
+name: "Release"
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & Publish Static Linux musl Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and musl targets
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-musl-builds
+
+      - name: Build static x86_64 and aarch64 musl binaries
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          cargo build --release --locked --target aarch64-unknown-linux-musl
+
+      - name: Verify static linkage and create checksummed tarballs
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-syncd"
+          ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-syncd"
+
+          file "${X86_BIN}" "${ARM_BIN}"
+          for bin in "${X86_BIN}" "${ARM_BIN}"; do
+            file "${bin}" | grep -q "static"
+            if readelf -l "${bin}" | grep -q "INTERP"; then
+              echo "ERROR: ${bin} has a dynamic PT_INTERP loader"
+              exit 1
+            fi
+            if readelf -d "${bin}" 2>/dev/null | grep -q "(NEEDED)"; then
+              echo "ERROR: ${bin} has dynamic NEEDED shared libraries"
+              readelf -d "${bin}"
+              exit 1
+            fi
+          done
+          if ldd "${X86_BIN}" 2>&1 | grep -q "=>"; then
+            echo "ERROR: x86_64 binary has dynamic library dependencies"
+            ldd "${X86_BIN}"
+            exit 1
+          fi
+
+          "${X86_BIN}" --version
+
+          mkdir -p dist/x86_64 dist/aarch64
+          install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-syncd
+          install -m 0755 "${ARM_BIN}" dist/aarch64/keepasswm-syncd
+          cp README.md LICENSE dist/x86_64/
+          cp README.md LICENSE dist/aarch64/
+
+          X86_TAR="keepasswm-syncd-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          ARM_TAR="keepasswm-syncd-${RELEASE_TAG}-linux-aarch64.tar.gz"
+          tar -C dist/x86_64 -czf "dist/${X86_TAR}" keepasswm-syncd README.md LICENSE
+          tar -C dist/aarch64 -czf "dist/${ARM_TAR}" keepasswm-syncd README.md LICENSE
+          (cd dist && sha256sum "${X86_TAR}" "${ARM_TAR}" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          X86_TAR="dist/keepasswm-syncd-${RELEASE_TAG}-linux-x86_64.tar.gz"
+          ARM_TAR="dist/keepasswm-syncd-${RELEASE_TAG}-linux-aarch64.tar.gz"
+          gh release create "${RELEASE_TAG}" \
+            "${X86_TAR}" \
+            "${ARM_TAR}" \
+            dist/SHA256SUMS \
+            --title "keepasswm-syncd ${RELEASE_TAG}" \
+            --generate-notes

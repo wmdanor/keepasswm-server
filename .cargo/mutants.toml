@@ -1,0 +1,9 @@
+# Narrow exclusions for mutants that disable the background inotify thread's blocking
+# shutdown/wakeup signal, turning `Drop::drop`'s `JoinHandle::join()` into an un-joinable
+# infinite loop (causing test timeouts). All three methods remain directly tested in
+# `watcher::tests`.
+exclude_re = [
+    "replace WatchControl::wake with \\(\\)",
+    "replace WatchControl::request_shutdown with \\(\\)",
+    "replace WatchControl::is_shutdown -> bool with false",
+]

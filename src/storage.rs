@@ -1,0 +1,1503 @@
+//! Single storage choke point: containment, symlink-safe file I/O, `flock` CAS,
+//! streaming SHA-256, KDBX header validation, and immutable backup rotation.
+
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use keepasswm_core_sync_protocol::{
+    BodyBytes, MIN_KDBX_BYTES, VaultHash, VaultName, VaultStat, validate_kdbx_header,
+};
+use rustix::fd::OwnedFd;
+use rustix::fs::{
+    AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, fchmod, flock, fstat, fsync,
+    linkat, mkdirat, openat, renameat, renameat_with, unlinkat,
+};
+use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
+/// Directory name inside `--data-dir` holding immutable encrypted backup copies.
+pub const BACKUPS_DIR_NAME: &str = ".backups";
+
+/// Lock file name inside `--data-dir` serializing vault reads/writes via `flock`.
+pub const LOCK_FILE_NAME: &str = ".keepasswm-syncd.lock";
+
+/// Streaming I/O chunk size (64 KiB) to avoid buffering entire vaults in RAM.
+const STREAM_CHUNK_BYTES: usize = 65_536;
+
+/// Maximum retry attempts when generating unique temp or backup filenames.
+const MAX_UNIQUE_NAME_ATTEMPTS: u32 = 10_000;
+
+/// Exact ASCII length of managed backup names (`<20d>-<9d>-<4d>-<8hex>.kdbx`).
+const MANAGED_BACKUP_NAME_LEN: usize = 49;
+
+/// Restrictive file mode (`0600`) for vaults, temp files, lock file, and backups.
+const MODE_FILE_0600: Mode = Mode::RUSR.union(Mode::WUSR);
+
+/// Restrictive directory mode (`0700`) for `.backups/` and per-vault backup dirs.
+const MODE_DIR_0700: Mode = Mode::RUSR.union(Mode::WUSR).union(Mode::XUSR);
+
+/// Group-writable or world-writable permission bits refused on `--data-dir`.
+const MODE_GROUP_OR_OTHER_WRITE: Mode = Mode::WGRP.union(Mode::WOTH);
+
+/// Open flags for pinning a directory descriptor without following symlinks.
+const FLAGS_OPEN_DIR: OFlags = OFlags::DIRECTORY
+    .union(OFlags::RDONLY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Open flags for reading a vault file without following symlinks or blocking on FIFOs.
+const FLAGS_OPEN_VAULT_RO: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+/// Open flags for creating an exclusive private temporary file.
+const FLAGS_CREATE_TEMP: OFlags = OFlags::CREATE
+    .union(OFlags::EXCL)
+    .union(OFlags::RDWR)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Open flags for opening/creating the `flock` lock file without following symlinks.
+const FLAGS_OPEN_LOCK: OFlags = OFlags::CREATE
+    .union(OFlags::RDWR)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+/// Process-local monotonic counter for unique temporary file names.
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Pinned read-only snapshot returned by [`Storage::open_for_get`].
+///
+/// The open [`File`] is positioned at byte offset `0` and pinned to the exact
+/// inode whose `sha256`, `body_bytes`, and `mtime` were computed under a shared lock,
+/// eliminating TOCTOU between the `GetOk` header and streamed body bytes.
+#[derive(Debug)]
+pub struct GetSnapshot {
+    /// Open read-only file descriptor positioned at offset 0.
+    pub file: File,
+    /// SHA-256 digest of the exact file contents.
+    pub sha256: VaultHash,
+    /// Validated byte length of the file.
+    pub body_bytes: BodyBytes,
+    /// Whole UTC Unix epoch modification timestamp in seconds.
+    pub mtime: i64,
+}
+
+/// Result of an atomic compare-and-swap `put` operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutOutcome {
+    /// Vault was created or replaced atomically with new bytes.
+    Committed(VaultStat),
+    /// Uploaded bytes matched the already-stored vault identically (no write or backup churn).
+    Unchanged(VaultStat),
+    /// `expected_sha256` did not match the current vault state; contains current stat.
+    Conflict(VaultStat),
+}
+
+/// Errors produced by storage operations.
+#[derive(Debug)]
+pub enum StorageError {
+    /// Requested vault file does not exist.
+    NotFound,
+    /// Upload or stored vault exceeds configured `max_vault_bytes`.
+    TooLarge,
+    /// Drained `put` body failed KDBX header validation (or stored vault is smaller/invalid KDBX).
+    InvalidKdbx,
+    /// Client stream reached EOF before sending the declared `body_bytes`.
+    TruncatedBody,
+    /// I/O error before or while draining a `put` body (unread bytes may remain on stream).
+    StreamIo(io::Error),
+    /// A vault, lock file, or backup path is a symlink or non-regular file/directory.
+    SymlinkOrSpecialFile,
+    /// `--data-dir` has unsafe group-writable or world-writable permissions.
+    InsecurePermissions,
+    /// Startup or post-drain filesystem I/O failure.
+    Io(io::Error),
+}
+
+impl StorageError {
+    /// Returns `true` if the error occurred before a `put` binary body was completely drained,
+    /// meaning the caller MUST close the connection to prevent stream desynchronization.
+    #[must_use]
+    pub const fn requires_put_disconnect(&self) -> bool {
+        match self {
+            Self::TooLarge | Self::TruncatedBody | Self::StreamIo(_) => true,
+            Self::NotFound
+            | Self::InvalidKdbx
+            | Self::SymlinkOrSpecialFile
+            | Self::InsecurePermissions
+            | Self::Io(_) => false,
+        }
+    }
+}
+
+impl std::fmt::Display for StorageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("vault does not exist"),
+            Self::TooLarge => f.write_str("vault exceeds maximum allowed size"),
+            Self::InvalidKdbx => f.write_str("invalid KDBX header"),
+            Self::TruncatedBody => f.write_str("truncated upload body"),
+            Self::StreamIo(err) => write!(f, "upload stream I/O error: {err}"),
+            Self::SymlinkOrSpecialFile => f.write_str("symlink or non-regular file rejected"),
+            Self::InsecurePermissions => {
+                f.write_str("data directory must not be group-writable or world-writable")
+            }
+            Self::Io(err) => write!(f, "storage I/O error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<io::Error> for StorageError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<Errno> for StorageError {
+    fn from(value: Errno) -> Self {
+        Self::Io(io::Error::from_raw_os_error(value.raw_os_error()))
+    }
+}
+
+/// Directory-fd-pinned, zero-knowledge encrypted vault store.
+#[derive(Debug)]
+pub struct Storage {
+    data_dir: PathBuf,
+    dir_fd: OwnedFd,
+    backups_dir_fd: OwnedFd,
+    keep_backups: usize,
+    max_vault_bytes: BodyBytes,
+}
+
+impl Storage {
+    /// Opens and validates `data_dir`, rejecting group- or world-writable directories,
+    /// and ensures `.backups/` (`0700`) and `.keepasswm-syncd.lock` (`0600`) exist and
+    /// are not symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] if `data_dir` does not exist, is not a directory,
+    /// has group/world write bits set, or `.backups/` / lock file validation fails.
+    pub fn open(
+        data_dir: &Path,
+        keep_backups: usize,
+        max_vault_bytes: BodyBytes,
+    ) -> Result<Self, StorageError> {
+        let canonical_dir = std::fs::canonicalize(data_dir)?;
+        let dir_fd = retry_intr(|| {
+            openat(
+                rustix::fs::CWD,
+                &canonical_dir,
+                FLAGS_OPEN_DIR,
+                Mode::empty(),
+            )
+        })
+        .map_err(map_open_err)?;
+
+        let dir_stat = fstat(&dir_fd)?;
+        if FileType::from_raw_mode(dir_stat.st_mode) != FileType::Directory {
+            return Err(StorageError::SymlinkOrSpecialFile);
+        }
+        if Mode::from_raw_mode(dir_stat.st_mode).intersects(MODE_GROUP_OR_OTHER_WRITE) {
+            return Err(StorageError::InsecurePermissions);
+        }
+
+        let backups_dir_fd = ensure_private_subdir(&dir_fd, BACKUPS_DIR_NAME)?;
+
+        // Fail fast if an attacker replaced the lock file with a symlink or special file.
+        let _startup_lock_check = open_lock_file(&dir_fd)?;
+
+        Ok(Self {
+            data_dir: canonical_dir,
+            dir_fd,
+            backups_dir_fd,
+            keep_backups,
+            max_vault_bytes,
+        })
+    }
+
+    /// Returns the canonicalized path of `--data-dir`.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Returns the configured maximum vault size.
+    #[must_use]
+    pub const fn max_vault_bytes(&self) -> BodyBytes {
+        self.max_vault_bytes
+    }
+
+    /// Computes metadata and SHA-256 for `vault` under a shared `flock`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::SymlinkOrSpecialFile`] if `vault` is a symlink or
+    /// non-regular file, or [`StorageError::Io`] on filesystem failure.
+    pub fn stat_vault(&self, vault: &VaultName) -> Result<VaultStat, StorageError> {
+        let _lock = self.acquire_lock(FlockOperation::LockShared)?;
+        match self.open_vault_readonly(vault)? {
+            None => Ok(VaultStat::Missing),
+            Some((mut file, size, mtime)) => {
+                let sha256 = hash_file_exact(&mut file, size)?;
+                Ok(VaultStat::Present {
+                    sha256,
+                    size,
+                    mtime,
+                })
+            }
+        }
+    }
+
+    /// Opens `vault` for streaming `get`, verifying metadata, KDBX header magic, and
+    /// computing SHA-256 under a shared `flock` before returning the rewound open descriptor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError::NotFound`] if the vault does not exist,
+    /// [`StorageError::TooLarge`] / [`StorageError::InvalidKdbx`] if stored
+    /// size or KDBX header violates protocol bounds, or [`StorageError::SymlinkOrSpecialFile`] /
+    /// [`StorageError::Io`] on filesystem errors.
+    pub fn open_for_get(&self, vault: &VaultName) -> Result<GetSnapshot, StorageError> {
+        let _lock = self.acquire_lock(FlockOperation::LockShared)?;
+        let Some((mut file, size, mtime)) = self.open_vault_readonly(vault)? else {
+            return Err(StorageError::NotFound);
+        };
+
+        if size < MIN_KDBX_BYTES {
+            return Err(StorageError::InvalidKdbx);
+        }
+        if size > self.max_vault_bytes.get() {
+            return Err(StorageError::TooLarge);
+        }
+        let body_bytes = BodyBytes::new(size).map_err(|_| StorageError::TooLarge)?;
+
+        let (sha256, header_bytes) = hash_file_exact_with_header(&mut file, size)?;
+        if validate_kdbx_header(&header_bytes).is_err() {
+            return Err(StorageError::InvalidKdbx);
+        }
+        file.seek(SeekFrom::Start(0))?;
+
+        Ok(GetSnapshot {
+            file,
+            sha256,
+            body_bytes,
+            mtime,
+        })
+    }
+
+    /// Performs a streaming, crash-safe atomic compare-and-swap upload.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on size rejection, truncated stream, invalid KDBX header,
+    /// symlink rejection, or filesystem I/O error.
+    pub fn put_vault<R: Read>(
+        &self,
+        vault: &VaultName,
+        expected_sha256: Option<VaultHash>,
+        body_bytes: BodyBytes,
+        reader: &mut R,
+    ) -> Result<PutOutcome, StorageError> {
+        self.put_vault_with_hook(vault, expected_sha256, body_bytes, reader, |_| {})
+    }
+
+    /// Identical to [`Self::put_vault`], invoking `on_committed` with the new [`VaultStat`]
+    /// immediately after atomic commit and BEFORE releasing the exclusive `flock`.
+    ///
+    /// Callers use this hook to update in-memory subscription state before any local
+    /// `inotify` watcher thread can acquire the shared `flock` and observe the committed file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StorageError`] on size rejection, truncated stream, invalid KDBX header,
+    /// symlink rejection, or filesystem I/O error.
+    pub fn put_vault_with_hook<R, F>(
+        &self,
+        vault: &VaultName,
+        expected_sha256: Option<VaultHash>,
+        body_bytes: BodyBytes,
+        reader: &mut R,
+        on_committed: F,
+    ) -> Result<PutOutcome, StorageError>
+    where
+        R: Read,
+        F: FnOnce(VaultStat),
+    {
+        if body_bytes.get() > self.max_vault_bytes.get() {
+            return Err(StorageError::TooLarge);
+        }
+
+        let (mut tmp_guard, tmp_file, new_hash) =
+            stream_validated_kdbx_into_temp(&self.dir_fd, reader, body_bytes.get())?;
+
+        let _lock = self.acquire_lock(FlockOperation::LockExclusive)?;
+
+        match self.open_vault_readonly(vault)? {
+            None => {
+                if expected_sha256.is_some() {
+                    return Ok(PutOutcome::Conflict(VaultStat::Missing));
+                }
+                let committed =
+                    self.commit_temp_file(&mut tmp_guard, &tmp_file, vault, new_hash)?;
+                on_committed(committed);
+                Ok(PutOutcome::Committed(committed))
+            }
+            Some((mut current_file, current_size, current_mtime)) => {
+                let current_hash = hash_file_exact(&mut current_file, current_size)?;
+                let current_stat = VaultStat::Present {
+                    sha256: current_hash,
+                    size: current_size,
+                    mtime: current_mtime,
+                };
+
+                let expected_matches = match expected_sha256 {
+                    Some(exp) => bool::from(exp.as_bytes().ct_eq(current_hash.as_bytes())),
+                    None => false,
+                };
+                if !expected_matches {
+                    return Ok(PutOutcome::Conflict(current_stat));
+                }
+
+                if bool::from(new_hash.as_bytes().ct_eq(current_hash.as_bytes())) {
+                    // Exact same ciphertext bytes: avoid redundant backup and inotify churn.
+                    on_committed(current_stat);
+                    return Ok(PutOutcome::Unchanged(current_stat));
+                }
+
+                let backup_dir_to_prune = if self.keep_backups > 0 {
+                    Some(self.archive_backup(
+                        vault,
+                        &mut current_file,
+                        current_size,
+                        current_hash,
+                    )?)
+                } else {
+                    None
+                };
+
+                let committed =
+                    self.commit_temp_file(&mut tmp_guard, &tmp_file, vault, new_hash)?;
+
+                // Prune older backups ONLY after the new vault version is durably committed,
+                // so a failed commit never permanently drops historical backup copies.
+                if let Some(vault_backup_dir_fd) = backup_dir_to_prune {
+                    let _ = self.prune_backups(&vault_backup_dir_fd);
+                }
+
+                on_committed(committed);
+                Ok(PutOutcome::Committed(committed))
+            }
+        }
+    }
+
+    fn commit_temp_file(
+        &self,
+        tmp_guard: &mut TempFileGuard<'_>,
+        tmp_file: &File,
+        vault: &VaultName,
+        new_hash: VaultHash,
+    ) -> Result<VaultStat, StorageError> {
+        retry_intr(|| fsync(tmp_file))?;
+        renameat(&self.dir_fd, &tmp_guard.name, &self.dir_fd, vault.as_str())?;
+        tmp_guard.disarm();
+        retry_intr(|| fsync(&self.dir_fd))?;
+
+        let st = fstat(tmp_file)?;
+        let size = u64::try_from(st.st_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file size"))?;
+        let mtime = st.st_mtime;
+
+        Ok(VaultStat::Present {
+            sha256: new_hash,
+            size,
+            mtime,
+        })
+    }
+
+    fn archive_backup(
+        &self,
+        vault: &VaultName,
+        current_file: &mut File,
+        current_size: u64,
+        current_hash: VaultHash,
+    ) -> Result<OwnedFd, StorageError> {
+        let vault_backup_dir_fd = ensure_private_subdir(&self.backups_dir_fd, vault.as_str())?;
+
+        let since_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let secs = since_epoch.as_secs();
+        let nanos = since_epoch.subsec_nanos();
+        let short_sha8 = format_short_sha8(current_hash.as_bytes());
+
+        let mut archived = false;
+        for seq in 0..MAX_UNIQUE_NAME_ATTEMPTS {
+            let backup_name = format!("{secs:020}-{nanos:09}-{seq:04}-{short_sha8}.kdbx");
+            match linkat(
+                &self.dir_fd,
+                vault.as_str(),
+                &vault_backup_dir_fd,
+                &backup_name,
+                AtFlags::empty(),
+            ) {
+                Ok(()) => {
+                    archived = true;
+                    break;
+                }
+                Err(Errno::EXIST) => {}
+                Err(
+                    Errno::XDEV
+                    | Errno::MLINK
+                    | Errno::PERM
+                    | Errno::OPNOTSUPP
+                    | Errno::ACCESS
+                    | Errno::NOSYS,
+                ) => match copy_backup_atomic(
+                    &vault_backup_dir_fd,
+                    &backup_name,
+                    current_file,
+                    current_size,
+                ) {
+                    Ok(()) => {
+                        archived = true;
+                        break;
+                    }
+                    Err(CopyBackupError::AlreadyExists) => {}
+                    Err(CopyBackupError::Other(err)) => return Err(err),
+                },
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if !archived {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not allocate unique backup filename",
+            )));
+        }
+
+        retry_intr(|| fsync(&vault_backup_dir_fd))?;
+        Ok(vault_backup_dir_fd)
+    }
+
+    fn prune_backups(&self, vault_backup_dir_fd: &OwnedFd) -> Result<(), StorageError> {
+        let mut dir = Dir::read_from(vault_backup_dir_fd)?;
+        let mut backups = BTreeSet::new();
+        while let Some(entry_res) = dir.read() {
+            let entry = entry_res?;
+            if entry.file_type() == FileType::Directory {
+                continue;
+            }
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            if is_managed_backup_name(name) {
+                backups.insert(name.to_owned());
+            }
+        }
+
+        let mut pruned_any = false;
+        while backups.len() > self.keep_backups {
+            let Some(oldest) = backups.pop_first() else {
+                break;
+            };
+            match unlinkat(vault_backup_dir_fd, &oldest, AtFlags::empty()) {
+                Ok(()) => pruned_any = true,
+                Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        if pruned_any {
+            retry_intr(|| fsync(vault_backup_dir_fd))?;
+        }
+        Ok(())
+    }
+
+    fn open_vault_readonly(
+        &self,
+        vault: &VaultName,
+    ) -> Result<Option<(File, u64, i64)>, StorageError> {
+        let fd = match retry_intr(|| {
+            openat(
+                &self.dir_fd,
+                vault.as_str(),
+                FLAGS_OPEN_VAULT_RO,
+                Mode::empty(),
+            )
+        }) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(err) => return Err(map_open_err(err)),
+        };
+
+        let st = fstat(&fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            return Err(StorageError::SymlinkOrSpecialFile);
+        }
+
+        let size = u64::try_from(st.st_size)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "negative file size"))?;
+        let mtime = st.st_mtime;
+
+        Ok(Some((File::from(fd), size, mtime)))
+    }
+
+    fn acquire_lock(&self, op: FlockOperation) -> Result<FileLockGuard, StorageError> {
+        let fd = open_lock_file(&self.dir_fd)?;
+        retry_intr(|| flock(&fd, op))?;
+        Ok(FileLockGuard { _fd: fd })
+    }
+}
+
+struct FileLockGuard {
+    _fd: OwnedFd,
+}
+
+struct TempFileGuard<'dir> {
+    dir_fd: &'dir OwnedFd,
+    name: String,
+    disarmed: bool,
+}
+
+impl<'dir> TempFileGuard<'dir> {
+    fn create(dir_fd: &'dir OwnedFd, prefix: &str) -> Result<(Self, File), StorageError> {
+        let pid = std::process::id();
+        for _ in 0..MAX_UNIQUE_NAME_ATTEMPTS {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = format!("{prefix}-{pid}-{seq}.part");
+            match retry_intr(|| openat(dir_fd, &name, FLAGS_CREATE_TEMP, MODE_FILE_0600)) {
+                Ok(fd) => {
+                    // Enforce 0600 regardless of process umask.
+                    retry_intr(|| fchmod(&fd, MODE_FILE_0600))?;
+                    let guard = Self {
+                        dir_fd,
+                        name,
+                        disarmed: false,
+                    };
+                    return Ok((guard, File::from(fd)));
+                }
+                Err(Errno::EXIST) => {}
+                Err(err) => return Err(map_open_err(err)),
+            }
+        }
+        Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate unique temporary file",
+        )))
+    }
+
+    fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let _ = unlinkat(self.dir_fd, &self.name, AtFlags::empty());
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CopyBackupError {
+    AlreadyExists,
+    Other(StorageError),
+}
+
+/// Returns `true` iff `name` strictly matches `<20d>-<9d>-<4d>-<8hex>.kdbx`.
+fn is_managed_backup_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != MANAGED_BACKUP_NAME_LEN || bytes.get(44..49) != Some(b".kdbx") {
+        return false;
+    }
+    let Some(secs) = bytes.get(0..20) else {
+        return false;
+    };
+    let Some(nanos) = bytes.get(21..30) else {
+        return false;
+    };
+    let Some(seq) = bytes.get(31..35) else {
+        return false;
+    };
+    let Some(sha8) = bytes.get(36..44) else {
+        return false;
+    };
+
+    bytes.get(20) == Some(&b'-')
+        && bytes.get(30) == Some(&b'-')
+        && bytes.get(35) == Some(&b'-')
+        && secs.iter().all(u8::is_ascii_digit)
+        && nanos.iter().all(u8::is_ascii_digit)
+        && seq.iter().all(u8::is_ascii_digit)
+        && sha8.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Maximum consecutive `EINTR` retries before surfacing the interruption error.
+const MAX_EINTR_RETRIES: u32 = 1_024;
+
+/// Reads from `reader` into `buf`, retrying transparently on [`io::ErrorKind::Interrupted`].
+pub(crate) fn read_retry_intr<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+    let mut last_err: Option<io::Error> = None;
+    for _ in 0..=MAX_EINTR_RETRIES {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "interrupted")))
+}
+
+fn ensure_private_subdir(parent_fd: &OwnedFd, name: &str) -> Result<OwnedFd, StorageError> {
+    match mkdirat(parent_fd, name, MODE_DIR_0700) {
+        Ok(()) | Err(Errno::EXIST) => {}
+        Err(err) => return Err(err.into()),
+    }
+
+    let fd = retry_intr(|| openat(parent_fd, name, FLAGS_OPEN_DIR, Mode::empty()))
+        .map_err(map_open_err)?;
+
+    let st = fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(StorageError::SymlinkOrSpecialFile);
+    }
+
+    if Mode::from_raw_mode(st.st_mode) != MODE_DIR_0700 {
+        retry_intr(|| fchmod(&fd, MODE_DIR_0700))?;
+    }
+    Ok(fd)
+}
+
+fn open_lock_file(dir_fd: &OwnedFd) -> Result<OwnedFd, StorageError> {
+    let fd = retry_intr(|| openat(dir_fd, LOCK_FILE_NAME, FLAGS_OPEN_LOCK, MODE_FILE_0600))
+        .map_err(map_open_err)?;
+
+    let st = fstat(&fd)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(StorageError::SymlinkOrSpecialFile);
+    }
+
+    if Mode::from_raw_mode(st.st_mode) != MODE_FILE_0600 {
+        retry_intr(|| fchmod(&fd, MODE_FILE_0600))?;
+    }
+    Ok(fd)
+}
+
+/// Validates the leading 12-byte KDBX header before creating a temp file on disk;
+/// if invalid, drains remaining `body_bytes` into a discard buffer so the wire stream
+/// stays synchronized without writing up to 64 MiB of rejected bytes to disk.
+fn stream_validated_kdbx_into_temp<'dir, R: Read>(
+    dir_fd: &'dir OwnedFd,
+    reader: &mut R,
+    body_bytes: u64,
+) -> Result<(TempFileGuard<'dir>, File, VaultHash), StorageError> {
+    let mut header = [0u8; 12];
+    let mut filled: usize = 0;
+    let mut remaining = body_bytes;
+
+    while filled < header.len() {
+        let Some(slice) = header.get_mut(filled..) else {
+            return Err(StorageError::StreamIo(io::Error::other(
+                "invalid header buffer slice",
+            )));
+        };
+        let n = read_retry_intr(reader, slice).map_err(StorageError::StreamIo)?;
+        if n == 0 {
+            return Err(StorageError::TruncatedBody);
+        }
+        filled = filled.saturating_add(n);
+        let n_u64 = u64::try_from(n).map_err(|_| {
+            StorageError::StreamIo(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk length overflow",
+            ))
+        })?;
+        remaining = remaining.checked_sub(n_u64).ok_or_else(|| {
+            StorageError::StreamIo(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "remaining underflow",
+            ))
+        })?;
+    }
+
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    if validate_kdbx_header(&header).is_err() {
+        drain_discard_exact(reader, &mut buf, remaining)?;
+        return Err(StorageError::InvalidKdbx);
+    }
+
+    let (tmp_guard, mut tmp_file) =
+        TempFileGuard::create(dir_fd, ".tmp").map_err(promote_to_stream_io)?;
+    let mut hasher = Sha256::new();
+    hasher.update(header);
+    tmp_file
+        .write_all(&header)
+        .map_err(StorageError::StreamIo)?;
+
+    while remaining > 0 {
+        let max_chunk = u64::try_from(buf.len()).unwrap_or(65_536);
+        let want = usize::try_from(remaining.min(max_chunk)).unwrap_or(1);
+        let Some(slice) = buf.get_mut(..want) else {
+            return Err(StorageError::StreamIo(io::Error::other(
+                "invalid stream buffer slice",
+            )));
+        };
+
+        let n = read_retry_intr(reader, slice).map_err(StorageError::StreamIo)?;
+        if n == 0 {
+            return Err(StorageError::TruncatedBody);
+        }
+
+        let Some(chunk) = slice.get(..n) else {
+            return Err(StorageError::StreamIo(io::Error::other(
+                "read exceeded buffer length",
+            )));
+        };
+
+        hasher.update(chunk);
+        tmp_file.write_all(chunk).map_err(StorageError::StreamIo)?;
+
+        let n_u64 = u64::try_from(n).map_err(|_| {
+            StorageError::StreamIo(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk length overflow",
+            ))
+        })?;
+        remaining = remaining.checked_sub(n_u64).ok_or_else(|| {
+            StorageError::StreamIo(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "remaining underflow",
+            ))
+        })?;
+    }
+
+    tmp_file.flush()?;
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((tmp_guard, tmp_file, VaultHash::from_bytes(digest)))
+}
+
+fn drain_discard_exact<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    mut remaining: u64,
+) -> Result<(), StorageError> {
+    let max_chunk = u64::try_from(buf.len()).unwrap_or(65_536);
+    while remaining > 0 {
+        let want = usize::try_from(remaining.min(max_chunk)).unwrap_or(1);
+        let Some(slice) = buf.get_mut(..want) else {
+            return Err(StorageError::StreamIo(io::Error::other(
+                "invalid discard buffer slice",
+            )));
+        };
+        let n = read_retry_intr(reader, slice).map_err(StorageError::StreamIo)?;
+        if n == 0 {
+            return Err(StorageError::TruncatedBody);
+        }
+        let n_u64 = u64::try_from(n).map_err(|_| {
+            StorageError::StreamIo(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk length overflow",
+            ))
+        })?;
+        remaining = remaining.checked_sub(n_u64).ok_or_else(|| {
+            StorageError::StreamIo(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "remaining underflow",
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn hash_file_exact(file: &mut File, expected_size: u64) -> Result<VaultHash, StorageError> {
+    let (hash, _header) = hash_file_exact_with_header(file, expected_size)?;
+    Ok(hash)
+}
+
+fn hash_file_exact_with_header(
+    file: &mut File,
+    expected_size: u64,
+) -> Result<(VaultHash, [u8; 12]), StorageError> {
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut hasher = Sha256::new();
+    let mut header = [0u8; 12];
+    let mut header_filled: usize = 0;
+    let mut total: u64 = 0;
+
+    loop {
+        let n = read_retry_intr(file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let Some(chunk) = buf.get(..n) else {
+            return Err(StorageError::Io(io::Error::other(
+                "read exceeded buffer length",
+            )));
+        };
+        if let Some(rest) = header.get_mut(header_filled..)
+            && !rest.is_empty()
+        {
+            let take = rest.len().min(chunk.len());
+            if let (Some(dst), Some(src)) = (rest.get_mut(..take), chunk.get(..take)) {
+                dst.copy_from_slice(src);
+                header_filled = header_filled.saturating_add(take);
+            }
+        }
+        hasher.update(chunk);
+        let n_u64 = u64::try_from(n)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk length overflow"))?;
+        total = total
+            .checked_add(n_u64)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "file size overflow"))?;
+        if total > expected_size {
+            return Err(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "vault file grew during read",
+            )));
+        }
+    }
+
+    if total != expected_size {
+        return Err(StorageError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "vault file size changed during read",
+        )));
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    Ok((VaultHash::from_bytes(digest), header))
+}
+
+fn copy_backup_atomic(
+    vault_backup_dir_fd: &OwnedFd,
+    backup_name: &str,
+    src_file: &mut File,
+    expected_size: u64,
+) -> Result<(), CopyBackupError> {
+    src_file
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| CopyBackupError::Other(e.into()))?;
+    let (mut tmp_guard, mut tmp_file) =
+        TempFileGuard::create(vault_backup_dir_fd, ".tmp-bak").map_err(CopyBackupError::Other)?;
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut copied: u64 = 0;
+
+    loop {
+        let n =
+            read_retry_intr(src_file, &mut buf).map_err(|e| CopyBackupError::Other(e.into()))?;
+        if n == 0 {
+            break;
+        }
+        let Some(chunk) = buf.get(..n) else {
+            return Err(CopyBackupError::Other(StorageError::Io(io::Error::other(
+                "read exceeded buffer length",
+            ))));
+        };
+        tmp_file
+            .write_all(chunk)
+            .map_err(|e| CopyBackupError::Other(e.into()))?;
+        let n_u64 = u64::try_from(n).map_err(|_| {
+            CopyBackupError::Other(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chunk length overflow",
+            )))
+        })?;
+        copied = copied.checked_add(n_u64).ok_or_else(|| {
+            CopyBackupError::Other(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup copy overflow",
+            )))
+        })?;
+        if copied > expected_size {
+            return Err(CopyBackupError::Other(StorageError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup source grew during copy",
+            ))));
+        }
+    }
+
+    if copied != expected_size {
+        return Err(CopyBackupError::Other(StorageError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "backup source size mismatch",
+        ))));
+    }
+
+    tmp_file
+        .flush()
+        .map_err(|e| CopyBackupError::Other(e.into()))?;
+    retry_intr(|| fsync(&tmp_file)).map_err(|e| CopyBackupError::Other(e.into()))?;
+    match renameat_with(
+        vault_backup_dir_fd,
+        &tmp_guard.name,
+        vault_backup_dir_fd,
+        backup_name,
+        RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => {
+            tmp_guard.disarm();
+            Ok(())
+        }
+        Err(Errno::EXIST) => Err(CopyBackupError::AlreadyExists),
+        Err(err) => Err(CopyBackupError::Other(err.into())),
+    }
+}
+
+fn format_short_sha8(digest: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(8);
+    for byte in digest.iter().take(4) {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn promote_to_stream_io(err: StorageError) -> StorageError {
+    match err {
+        StorageError::Io(io_err) | StorageError::StreamIo(io_err) => StorageError::StreamIo(io_err),
+        other @ (StorageError::NotFound
+        | StorageError::TooLarge
+        | StorageError::InvalidKdbx
+        | StorageError::TruncatedBody
+        | StorageError::SymlinkOrSpecialFile
+        | StorageError::InsecurePermissions) => {
+            StorageError::StreamIo(io::Error::other(other.to_string()))
+        }
+    }
+}
+
+fn map_open_err(err: Errno) -> StorageError {
+    if err == Errno::LOOP || err == Errno::NOTDIR {
+        StorageError::SymlinkOrSpecialFile
+    } else {
+        StorageError::from(err)
+    }
+}
+
+fn retry_intr<T, F>(mut op: F) -> Result<T, Errno>
+where
+    F: FnMut() -> Result<T, Errno>,
+{
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(Errno::INTR) => {}
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn sample_kdbx(payload: &[u8]) -> Vec<u8> {
+        let mut out = vec![
+            0x03, 0xD9, 0xA2, 0x9A, 0x67, 0xFB, 0x4B, 0xB5, 0x00, 0x00, 0x04, 0x00,
+        ];
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn vname(raw: &str) -> VaultName {
+        VaultName::parse(raw).unwrap()
+    }
+
+    fn blen(bytes: &[u8]) -> BodyBytes {
+        BodyBytes::new(u64::try_from(bytes.len()).unwrap()).unwrap()
+    }
+
+    struct InterruptOnceReader {
+        calls: u32,
+        interrupted: bool,
+        payload: Vec<u8>,
+        offset: usize,
+        fail_after: bool,
+    }
+
+    impl Read for InterruptOnceReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls = self.calls.saturating_add(1);
+            if !self.interrupted {
+                self.interrupted = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "simulated EINTR",
+                ));
+            }
+            if self.offset >= self.payload.len() {
+                if self.fail_after {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "boom"));
+                }
+                return Ok(0);
+            }
+            let remaining = &self.payload[self.offset..];
+            let take = remaining.len().min(buf.len());
+            buf[..take].copy_from_slice(&remaining[..take]);
+            self.offset = self.offset.saturating_add(take);
+            Ok(take)
+        }
+    }
+
+    struct AlwaysInterruptReader {
+        calls: u32,
+    }
+
+    impl Read for AlwaysInterruptReader {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            self.calls = self.calls.saturating_add(1);
+            Err(io::Error::new(io::ErrorKind::Interrupted, "always EINTR"))
+        }
+    }
+
+    #[test]
+    fn read_retry_intr_retries_eintr_and_surfaces_other_errors() {
+        let mut reader = InterruptOnceReader {
+            calls: 0,
+            interrupted: false,
+            payload: b"hello".to_vec(),
+            offset: 0,
+            fail_after: true,
+        };
+        let mut buf = [0u8; 8];
+        let n = read_retry_intr(&mut reader, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(reader.calls, 2);
+
+        let err = read_retry_intr(&mut reader, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(reader.calls, 3);
+
+        // Bounded EINTR retry cap prevents infinite hangs under signal storms.
+        let mut always = AlwaysInterruptReader { calls: 0 };
+        let err = read_retry_intr(&mut always, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(always.calls, MAX_EINTR_RETRIES + 1);
+    }
+
+    #[test]
+    fn create_stat_get_update_conflict_and_backup_rotation() {
+        let dir = TempDir::new().unwrap();
+        let store = Storage::open(dir.path(), 3, BodyBytes::new(1024 * 1024).unwrap()).unwrap();
+        let vault = vname("personal.kdbx");
+
+        assert_eq!(store.stat_vault(&vault).unwrap(), VaultStat::Missing);
+        assert!(matches!(
+            store.open_for_get(&vault),
+            Err(StorageError::NotFound)
+        ));
+
+        let v1 = sample_kdbx(b"version-1");
+        let mut cur = Cursor::new(&v1);
+        let PutOutcome::Committed(s1) = store.put_vault(&vault, None, blen(&v1), &mut cur).unwrap()
+        else {
+            panic!("expected committed");
+        };
+        assert!(s1.exists());
+        assert_eq!(s1.size(), u64::try_from(v1.len()).unwrap());
+
+        let vault_mode = std::fs::metadata(dir.path().join("personal.kdbx"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(vault_mode, 0o600);
+        let backups_mode = std::fs::metadata(dir.path().join(BACKUPS_DIR_NAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(backups_mode, 0o700);
+
+        // Same-hash put is a no-op with zero backups created.
+        let mut cur = Cursor::new(&v1);
+        let outcome = store
+            .put_vault(&vault, s1.sha256(), blen(&v1), &mut cur)
+            .unwrap();
+        assert_eq!(outcome, PutOutcome::Unchanged(s1));
+        assert!(
+            !dir.path()
+                .join(BACKUPS_DIR_NAME)
+                .join("personal.kdbx")
+                .exists()
+        );
+
+        // Wrong expected hash triggers Conflict and preserves v1.
+        let v_bad = sample_kdbx(b"conflict-attempt");
+        let mut cur = Cursor::new(&v_bad);
+        let outcome = store
+            .put_vault(&vault, None, blen(&v_bad), &mut cur)
+            .unwrap();
+        assert_eq!(outcome, PutOutcome::Conflict(s1));
+
+        // Seed an admin-created subdirectory and custom .kdbx file inside .backups/personal.kdbx/
+        // to prove prune_backups ignores both and never fails with EISDIR.
+        let vault_bak_dir = dir.path().join(BACKUPS_DIR_NAME).join("personal.kdbx");
+        std::fs::create_dir_all(vault_bak_dir.join("keep.kdbx")).unwrap();
+        std::fs::write(vault_bak_dir.join("manual.kdbx"), b"admin-note").unwrap();
+
+        // 5 sequential updates retain exactly 3 managed backups (oldest pruned) with matching short sha8.
+        let mut prev_hash = s1.sha256();
+        let mut last_archived_prefix = String::new();
+        for i in 2..=6u8 {
+            last_archived_prefix = prev_hash.unwrap().to_hex_string()[..8].to_owned();
+            let bytes = sample_kdbx(&[b'v', i]);
+            let mut cur = Cursor::new(&bytes);
+            let PutOutcome::Committed(st) = store
+                .put_vault(&vault, prev_hash, blen(&bytes), &mut cur)
+                .unwrap()
+            else {
+                panic!("expected committed");
+            };
+            prev_hash = st.sha256();
+        }
+        assert_eq!(
+            format_short_sha8(&[
+                0x01, 0x23, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0
+            ]),
+            "0123abcd"
+        );
+
+        assert!(vault_bak_dir.join("keep.kdbx").is_dir());
+        assert!(vault_bak_dir.join("manual.kdbx").is_file());
+
+        let managed_backup_files: Vec<_> = std::fs::read_dir(&vault_bak_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| is_managed_backup_name(name))
+            .collect();
+        assert_eq!(managed_backup_files.len(), 3);
+        assert!(
+            managed_backup_files
+                .iter()
+                .any(|name| name.contains(&last_archived_prefix)),
+            "backup filename should include archived short sha8 {last_archived_prefix}: {managed_backup_files:?}"
+        );
+
+        // open_for_get reads latest bytes matching sha256.
+        let mut snap = store.open_for_get(&vault).unwrap();
+        assert_eq!(Some(snap.sha256), prev_hash);
+        let mut downloaded = Vec::new();
+        snap.file.read_to_end(&mut downloaded).unwrap();
+        assert_eq!(downloaded, sample_kdbx(&[b'v', 6]));
+    }
+
+    #[test]
+    fn managed_backup_name_validation_rejects_malformed_names() {
+        assert!(is_managed_backup_name(
+            "00000000001766700000-123456789-0000-deadbeef.kdbx"
+        ));
+        assert!(!is_managed_backup_name("manual.kdbx"));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000_123456789-0000-deadbeef.kdbx"
+        ));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000-123456789_0000-deadbeef.kdbx"
+        ));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000-123456789-0000_deadbeef.kdbx"
+        ));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000-123456789-0000-DEADBEEF.kdbx"
+        ));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000-123456789-0000-deadbeef.KDBX"
+        ));
+        assert!(!is_managed_backup_name(
+            "0000000000176670000a-123456789-0000-deadbeef.kdbx"
+        ));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000-12345678a-0000-deadbeef.kdbx"
+        ));
+        assert!(!is_managed_backup_name(
+            "00000000001766700000-123456789-000a-deadbeef.kdbx"
+        ));
+    }
+
+    #[test]
+    fn exact_bounds_zero_backups_and_multichunk_streaming() {
+        let dir = TempDir::new().unwrap();
+        let max_bytes: u64 = 131_072; // 128 KiB (> 64 KiB chunk size)
+        let store = Storage::open(dir.path(), 0, BodyBytes::new(max_bytes).unwrap()).unwrap();
+        let vault = vname("bounds.kdbx");
+
+        // Exact MIN_KDBX_BYTES (12 bytes) succeeds for put and get.
+        let min_vault = sample_kdbx(b"");
+        assert_eq!(u64::try_from(min_vault.len()).unwrap(), MIN_KDBX_BYTES);
+        let mut cur = Cursor::new(&min_vault);
+        let PutOutcome::Committed(s_min) = store
+            .put_vault(&vault, None, blen(&min_vault), &mut cur)
+            .unwrap()
+        else {
+            panic!("expected committed");
+        };
+        let snap_min = store.open_for_get(&vault).unwrap();
+        assert_eq!(snap_min.body_bytes.get(), MIN_KDBX_BYTES);
+
+        // Exact max_vault_bytes (> 64 KiB, multi-chunk) succeeds and creates zero backups when keep_backups == 0.
+        let max_payload = vec![0x5Au8; usize::try_from(max_bytes - MIN_KDBX_BYTES).unwrap()];
+        let max_vault = sample_kdbx(&max_payload);
+        assert_eq!(u64::try_from(max_vault.len()).unwrap(), max_bytes);
+        let mut cur = Cursor::new(&max_vault);
+        let PutOutcome::Committed(s_max) = store
+            .put_vault(&vault, s_min.sha256(), blen(&max_vault), &mut cur)
+            .unwrap()
+        else {
+            panic!("expected committed");
+        };
+        assert_eq!(s_max.size(), max_bytes);
+        assert!(
+            !dir.path()
+                .join(BACKUPS_DIR_NAME)
+                .join("bounds.kdbx")
+                .exists()
+        );
+        let mut snap_max = store.open_for_get(&vault).unwrap();
+        assert_eq!(snap_max.body_bytes.get(), max_bytes);
+        let mut read_back = Vec::new();
+        snap_max.file.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, max_vault);
+
+        // Stored file smaller than MIN_KDBX_BYTES (11 bytes) rejected by open_for_get.
+        std::fs::write(dir.path().join("tiny.kdbx"), [0u8; 11]).unwrap();
+        assert!(matches!(
+            store.open_for_get(&vname("tiny.kdbx")),
+            Err(StorageError::InvalidKdbx)
+        ));
+
+        // Stored file >= 12 bytes with invalid KDBX magic rejected by open_for_get.
+        std::fs::write(dir.path().join("corrupt.kdbx"), [0xFFu8; 32]).unwrap();
+        assert!(matches!(
+            store.open_for_get(&vname("corrupt.kdbx")),
+            Err(StorageError::InvalidKdbx)
+        ));
+
+        // Stored file larger than max_vault_bytes rejected by open_for_get.
+        std::fs::write(
+            dir.path().join("huge.kdbx"),
+            vec![0u8; usize::try_from(max_bytes + 1).unwrap()],
+        )
+        .unwrap();
+        assert!(matches!(
+            store.open_for_get(&vname("huge.kdbx")),
+            Err(StorageError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn copy_backup_atomic_noreplace_disarm_display_and_insecure_dir() {
+        let dir = TempDir::new().unwrap();
+        // Pre-create permissive .backups (0755) and lockfile (0644) and verify Storage::open tightens them.
+        let pre_backups = dir.path().join(BACKUPS_DIR_NAME);
+        std::fs::create_dir(&pre_backups).unwrap();
+        std::fs::set_permissions(&pre_backups, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pre_lock = dir.path().join(LOCK_FILE_NAME);
+        std::fs::write(&pre_lock, b"").unwrap();
+        std::fs::set_permissions(&pre_lock, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let store = Storage::open(dir.path(), 2, BodyBytes::new(1024).unwrap()).unwrap();
+        assert_eq!(
+            std::fs::metadata(&pre_backups)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&pre_lock).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Group-writable or world-writable data_dir is rejected at startup.
+        let insecure = TempDir::new().unwrap();
+        std::fs::set_permissions(insecure.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        assert!(matches!(
+            Storage::open(insecure.path(), 2, BodyBytes::new(1024).unwrap()),
+            Err(StorageError::InsecurePermissions)
+        ));
+
+        // Direct test of TempFileGuard::disarm preserving the file on drop.
+        let (mut guard, mut file) = TempFileGuard::create(&store.dir_fd, ".tmp-disarm").unwrap();
+        let temp_name = guard.name.clone();
+        file.write_all(b"keep-me").unwrap();
+        guard.disarm();
+        drop(guard);
+        assert!(dir.path().join(&temp_name).exists());
+        std::fs::remove_file(dir.path().join(&temp_name)).unwrap();
+
+        // Direct test of copy_backup_atomic fallback (multi-chunk > 64 KiB + NOREPLACE + mismatch errors).
+        let src_path = dir.path().join("src.kdbx");
+        let src_bytes = sample_kdbx(&vec![0x7Cu8; 70_000]);
+        std::fs::write(&src_path, &src_bytes).unwrap();
+        let mut src_file = File::open(&src_path).unwrap();
+        copy_backup_atomic(
+            &store.backups_dir_fd,
+            "copied.kdbx",
+            &mut src_file,
+            u64::try_from(src_bytes.len()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join(BACKUPS_DIR_NAME).join("copied.kdbx")).unwrap(),
+            src_bytes
+        );
+
+        // Attempting to copy over an existing backup returns AlreadyExists and preserves original.
+        let collision = copy_backup_atomic(
+            &store.backups_dir_fd,
+            "copied.kdbx",
+            &mut src_file,
+            u64::try_from(src_bytes.len()).unwrap(),
+        );
+        assert!(matches!(collision, Err(CopyBackupError::AlreadyExists)));
+        assert_eq!(
+            std::fs::read(dir.path().join(BACKUPS_DIR_NAME).join("copied.kdbx")).unwrap(),
+            src_bytes
+        );
+
+        let wrong_too_large = copy_backup_atomic(
+            &store.backups_dir_fd,
+            "bad.kdbx",
+            &mut src_file,
+            u64::try_from(src_bytes.len() + 5).unwrap(),
+        );
+        assert!(matches!(
+            wrong_too_large,
+            Err(CopyBackupError::Other(StorageError::Io(_)))
+        ));
+        assert!(!dir.path().join(BACKUPS_DIR_NAME).join("bad.kdbx").exists());
+
+        let wrong_too_small =
+            copy_backup_atomic(&store.backups_dir_fd, "bad2.kdbx", &mut src_file, 100);
+        assert!(matches!(
+            wrong_too_small,
+            Err(CopyBackupError::Other(StorageError::Io(_)))
+        ));
+        assert!(!dir.path().join(BACKUPS_DIR_NAME).join("bad2.kdbx").exists());
+
+        // map_open_err maps LOOP and NOTDIR to SymlinkOrSpecialFile, others to Io.
+        assert!(matches!(
+            map_open_err(Errno::LOOP),
+            StorageError::SymlinkOrSpecialFile
+        ));
+        assert!(matches!(
+            map_open_err(Errno::NOTDIR),
+            StorageError::SymlinkOrSpecialFile
+        ));
+        assert!(matches!(map_open_err(Errno::ACCESS), StorageError::Io(_)));
+
+        // StorageError::Display produces non-empty messages for every variant.
+        for err in [
+            StorageError::NotFound,
+            StorageError::TooLarge,
+            StorageError::InvalidKdbx,
+            StorageError::TruncatedBody,
+            StorageError::StreamIo(io::Error::other("stream")),
+            StorageError::SymlinkOrSpecialFile,
+            StorageError::InsecurePermissions,
+            StorageError::Io(io::Error::other("io")),
+        ] {
+            assert_ne!(err.to_string(), "");
+        }
+    }
+
+    #[test]
+    fn rejects_symlinks_and_drains_invalid_kdbx_without_disk_writes() {
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let target = outside.path().join("secret.kdbx");
+        std::fs::write(&target, sample_kdbx(b"outside")).unwrap();
+        symlink(&target, dir.path().join("linked.kdbx")).unwrap();
+
+        let store = Storage::open(dir.path(), 5, BodyBytes::new(200_000).unwrap()).unwrap();
+        let linked = vname("linked.kdbx");
+        assert!(matches!(
+            store.stat_vault(&linked),
+            Err(StorageError::SymlinkOrSpecialFile)
+        ));
+        assert!(matches!(
+            store.open_for_get(&linked),
+            Err(StorageError::SymlinkOrSpecialFile)
+        ));
+
+        let clean = vname("clean.kdbx");
+        // Truncated header (< 12 bytes received) fails with TruncatedBody.
+        let tiny_partial = [0x03u8; 5];
+        let mut cur = Cursor::new(&tiny_partial);
+        assert!(matches!(
+            store.put_vault(&clean, None, BodyBytes::new(20).unwrap(), &mut cur),
+            Err(StorageError::TruncatedBody)
+        ));
+
+        // Truncated post-header body cleans up temp files.
+        let partial = sample_kdbx(b"short");
+        let mut cur = Cursor::new(&partial);
+        assert!(matches!(
+            store.put_vault(
+                &clean,
+                None,
+                BodyBytes::new(u64::try_from(partial.len() + 10).unwrap()).unwrap(),
+                &mut cur,
+            ),
+            Err(StorageError::TruncatedBody)
+        ));
+
+        // Multi-chunk invalid KDBX payload drains exact body_bytes and returns InvalidKdbx.
+        let mut not_kdbx = vec![b'X'; 70_000];
+        not_kdbx.extend_from_slice(b"TRAILER");
+        let mut cur = Cursor::new(&not_kdbx);
+        assert!(matches!(
+            store.put_vault(&clean, None, BodyBytes::new(70_000).unwrap(), &mut cur),
+            Err(StorageError::InvalidKdbx)
+        ));
+        let mut trailer = Vec::new();
+        cur.read_to_end(&mut trailer).unwrap();
+        assert_eq!(trailer, b"TRAILER");
+
+        // Truncated invalid KDBX payload returns TruncatedBody (stream desync).
+        let short_bad = vec![b'X'; 20];
+        let mut cur = Cursor::new(&short_bad);
+        assert!(matches!(
+            store.put_vault(&clean, None, BodyBytes::new(100).unwrap(), &mut cur),
+            Err(StorageError::TruncatedBody)
+        ));
+
+        // Oversized upload rejected before streaming.
+        let oversized = sample_kdbx(&vec![0xAA; 200_100]);
+        let mut cur = Cursor::new(&oversized);
+        assert!(matches!(
+            store.put_vault(&clean, None, blen(&oversized), &mut cur),
+            Err(StorageError::TooLarge)
+        ));
+
+        // Verify zero leftover .tmp-* files in data_dir.
+        let tmp_leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
+            .collect();
+        assert!(tmp_leftovers.is_empty());
+    }
+}

@@ -1,0 +1,11 @@
+/target/
+/mutants.out/
+/mutants.out.old/
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+.DS_Store
+__pycache__/
+*.pyc

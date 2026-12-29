@@ -1,0 +1,236 @@
+name: "CI"
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  schedule:
+    # Weekly full-workspace mutation test sweep (Sunday 04:00 UTC).
+    - cron: "0 4 * * 0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt-and-clippy:
+    name: Format, Clippy & Audit Gate Self-Test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run strict Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run static security hygiene checks
+        run: ./scripts/dev/security-hygiene.sh
+
+      - name: Run security audit gate parser self-test
+        run: python3 scripts/dev/check-pr-security-audit.py --self-test
+
+  test:
+    name: Tests & Real OpenSSH ForceCommand Integration
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Ensure OpenSSH sshd is available for ForceCommand integration tests
+        run: |
+          if [ ! -x /usr/sbin/sshd ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends openssh-server openssh-client
+          fi
+          /usr/sbin/sshd -V 2>&1 || true
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Run unit, concurrency, push latency, and real sshd tests
+        env:
+          KEEPASSWM_REQUIRE_SSHD_TEST: "1"
+        run: cargo test --workspace --locked
+
+  deny:
+    name: Cargo Deny (Advisories, Licenses, Bans, Sources)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CARGO_DENY_VERSION: "0.22.3"
+      CARGO_DENY_SHA256: "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Download and verify pinned cargo-deny
+        run: |
+          tmpdir="$(mktemp -d)"
+          tarball="${tmpdir}/cargo-deny.tar.gz"
+          curl -sSfL \
+            "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            -o "${tarball}"
+          echo "${CARGO_DENY_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" -C "${tmpdir}"
+          install -m 0755 "${tmpdir}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny" "${HOME}/.cargo/bin/cargo-deny"
+          rm -rf "${tmpdir}"
+          cargo deny --version
+
+      - name: Run cargo-deny checks
+        run: cargo deny --locked check
+
+  mutants:
+    name: Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_MUTANTS_VERSION: "27.1.0"
+      CARGO_MUTANTS_SHA256: "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Download and verify pinned cargo-mutants
+        run: |
+          tmpdir="$(mktemp -d)"
+          tarball="${tmpdir}/cargo-mutants.tar.gz"
+          curl -sSfL \
+            "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CARGO_MUTANTS_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "${tarball}"
+          echo "${CARGO_MUTANTS_SHA256}  ${tarball}" | sha256sum -c -
+          tar -xzf "${tarball}" -C "${tmpdir}"
+          bin_path="$(find "${tmpdir}" -name cargo-mutants -type f -print -quit)"
+          install -m 0755 "${bin_path}" "${HOME}/.cargo/bin/cargo-mutants"
+          rm -rf "${tmpdir}"
+          cargo mutants --version
+
+      - name: Run cargo-mutants
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            diff_file="$(mktemp)"
+            trap 'rm -f "${diff_file}"' EXIT
+            git diff "origin/${BASE_REF}...HEAD" -- src/ > "${diff_file}"
+            if [ ! -s "${diff_file}" ]; then
+              echo "No Rust source changes in this PR; skipping diff mutation test."
+              exit 0
+            fi
+            cargo mutants --in-diff "${diff_file}" --cargo-arg=--locked --no-shuffle
+          else
+            cargo mutants --cargo-arg=--locked --no-shuffle
+          fi
+
+  musl-builds:
+    name: Static Linux musl Builds (x86_64 & aarch64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain and musl targets
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: musl-builds
+
+      - name: Build static x86_64 and aarch64 musl binaries
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          cargo build --release --locked --target aarch64-unknown-linux-musl
+
+      - name: Verify static linkage and package build artifacts
+        run: |
+          X86_BIN="target/x86_64-unknown-linux-musl/release/keepasswm-syncd"
+          ARM_BIN="target/aarch64-unknown-linux-musl/release/keepasswm-syncd"
+
+          file "${X86_BIN}" "${ARM_BIN}"
+          for bin in "${X86_BIN}" "${ARM_BIN}"; do
+            file "${bin}" | grep -q "static"
+            if readelf -l "${bin}" | grep -q "INTERP"; then
+              echo "ERROR: ${bin} has a dynamic PT_INTERP loader"
+              exit 1
+            fi
+            if readelf -d "${bin}" 2>/dev/null | grep -q "(NEEDED)"; then
+              echo "ERROR: ${bin} has dynamic NEEDED shared libraries"
+              readelf -d "${bin}"
+              exit 1
+            fi
+          done
+          if ldd "${X86_BIN}" 2>&1 | grep -q "=>"; then
+            echo "ERROR: x86_64 binary has dynamic library dependencies"
+            ldd "${X86_BIN}"
+            exit 1
+          fi
+
+          "${X86_BIN}" --version
+          ls -lh "${X86_BIN}" "${ARM_BIN}"
+
+          mkdir -p dist/x86_64 dist/aarch64
+          install -m 0755 "${X86_BIN}" dist/x86_64/keepasswm-syncd
+          install -m 0755 "${ARM_BIN}" dist/aarch64/keepasswm-syncd
+          cp README.md LICENSE dist/x86_64/
+          cp README.md LICENSE dist/aarch64/
+          tar -C dist/x86_64 -czf dist/keepasswm-syncd-linux-x86_64.tar.gz keepasswm-syncd README.md LICENSE
+          tar -C dist/aarch64 -czf dist/keepasswm-syncd-linux-aarch64.tar.gz keepasswm-syncd README.md LICENSE
+          (cd dist && sha256sum keepasswm-syncd-linux-x86_64.tar.gz keepasswm-syncd-linux-aarch64.tar.gz > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Upload static musl build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: keepasswm-syncd-musl-binaries
+          path: |
+            dist/keepasswm-syncd-linux-x86_64.tar.gz
+            dist/keepasswm-syncd-linux-aarch64.tar.gz
+            dist/SHA256SUMS
+          retention-days: 14
