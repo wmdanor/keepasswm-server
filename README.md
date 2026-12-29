@@ -8,7 +8,7 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 - **No daemon, no open WAN ports, no TLS certificates:** OpenSSH launches `keepasswm-server` on demand via `ForceCommand` over your home LAN or WireGuard VPN using SSH public-key authentication.
 - **Atomic compare-and-swap (`put`):** Uploads stream directly to a `0600` temporary file (refusing symlinks), acquire an exclusive `flock`, verify `expected_sha256` against the current vault, `fsync`, and atomically `rename`. Concurrent writers never overwrite each other — a conflict returns the current vault metadata so the client merges locally and retries.
 - **Sub-second cross-device push:** Linux `inotify` watches the data directory and delivers `changed` events over open SSH sessions as soon as another device saves a vault, with periodic `heartbeat` frames to keep connections healthy.
-- **Immutable encrypted backups:** Every successful overwrite archives the previous encrypted `.kdbx` under `.backups/<vault>.d/` (retaining the newest 50 copies by default). Backup paths are never reachable through the sync protocol.
+- **Immutable encrypted backups:** Every successful overwrite archives the previous encrypted `.kdbx` under `.backups/<vault>.d/` as `YYYY-MM-DD_HH-MM-SS.mmmZ_<8hex>.kdbx` (retaining the newest 50 copies by default). Backup paths are never reachable through the sync protocol.
 
 ## Quick Setup (Home Linux Server over LAN or WireGuard)
 
@@ -66,7 +66,7 @@ Zero-knowledge, single-binary SSH `ForceCommand` sync server for [KeePassWM](htt
 
 ## Updating over SSH (Headless Servers)
 
-Every merge to `main` automatically builds and publishes a versioned stable GitHub Release tagged `v0.1.0-wm.<N>` (marked `Latest`, matching KeePassWM Desktop and Android; manual `v*` SemVer tags are also supported), so `sudo keepasswm-server-update` always pulls the latest merged build.
+`keepasswm-server` publishes clean SemVer stable releases (`v0.1.0`, `v0.1.1`, `v0.2.0`, ...) marked `Latest` whenever `Cargo.toml`'s `version` is bumped and merged to `main` (or when a `v*` tag is pushed). Normal merges to `main` that do not bump `Cargo.toml` automatically update the rolling `nightly` GitHub prerelease without changing `Latest`. Release and CI binaries embed their short commit SHA in `keepasswm-server --version` (for example, `keepasswm-server 0.1.0 (5db1385)`).
 
 `scripts/keepasswm-server-update.sh` provides a non-interactive POSIX shell updater that downloads official static musl tarballs over HTTPS (TLS 1.2+), verifies `SHA256SUMS` strictly against the expected filename, checks `--version` before swapping, saves the previous binary to `/usr/local/bin/keepasswm-server.prev`, and performs an atomic same-filesystem replace.
 
@@ -97,11 +97,14 @@ ssh homeserver 'sudo keepasswm-server-update --reconnect'
 # Dry-run check without changing anything on disk
 ssh homeserver 'sudo keepasswm-server-update --check'
 
-# Pin an exact stable release tag (e.g. v0.1.0-wm.12 or v0.1.0)
-ssh homeserver 'sudo keepasswm-server-update v0.1.0-wm.12'
+# Install or update to the rolling nightly prerelease from main
+ssh homeserver 'sudo keepasswm-server-update --nightly --reconnect'
 
-# Install a PR preview prerelease build (e.g. PR #2) for pre-merge testing
-ssh homeserver 'sudo keepasswm-server-update --pr 2 --reconnect'
+# Pin an exact stable release tag (e.g. v0.1.0 or v0.1.1)
+ssh homeserver 'sudo keepasswm-server-update v0.1.0'
+
+# Install a PR preview prerelease build (e.g. PR #5) for pre-merge testing
+ssh homeserver 'sudo keepasswm-server-update --pr 5 --reconnect'
 
 # Instant atomic rollback to /usr/local/bin/keepasswm-server.prev
 ssh homeserver 'sudo keepasswm-server-update --rollback --reconnect'
@@ -116,11 +119,13 @@ For non-interactive SSH updates without a `sudo` password prompt, create `/etc/s
     /usr/local/bin/keepasswm-server-update "", \
     /usr/local/bin/keepasswm-server-update --reconnect, \
     /usr/local/bin/keepasswm-server-update --check, \
+    /usr/local/bin/keepasswm-server-update --nightly, \
+    /usr/local/bin/keepasswm-server-update --nightly --reconnect, \
     /usr/local/bin/keepasswm-server-update --rollback, \
     /usr/local/bin/keepasswm-server-update --rollback --reconnect
 ```
 
-If you also want passwordless `--pr <N>` or pinned-tag updates over SSH, allow both bare and parameterized invocations (`/usr/local/bin/keepasswm-server-update "", /usr/local/bin/keepasswm-server-update *`) — as defense in depth, `keepasswm-server-update` automatically passes `curl -q`, clears caller TLS/curl config env vars, and refuses `--base-url`, `--install-path`, and `--allow-insecure-test-http` whenever invoked via `sudo`/`doas`/`pkexec`. Ensure `/usr/local/bin/keepasswm-server-update` is owned by `root:root` with mode `0755` so only root can modify it.
+Omit the `--nightly` lines above if you only want passwordless stable releases. If you also want passwordless `--pr <N>` or pinned-tag updates over SSH, allow both bare and parameterized invocations (`/usr/local/bin/keepasswm-server-update "", /usr/local/bin/keepasswm-server-update *`) — as defense in depth, `keepasswm-server-update` automatically passes `curl -q`, clears caller TLS/curl config env vars, and refuses `--base-url`, `--install-path`, and `--allow-insecure-test-http` whenever invoked via `sudo`/`doas`/`pkexec`. Ensure `/usr/local/bin/keepasswm-server-update` is owned by `root:root` with mode `0755` so only root can modify it.
 
 ## CLI Options
 

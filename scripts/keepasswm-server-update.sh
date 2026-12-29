@@ -1,6 +1,6 @@
 #!/bin/sh
-# Non-interactive updater for keepasswm-server (stable releases, pinned tags,
-# PR previews, atomic same-filesystem rollback, and optional SIGTERM reconnect).
+# Non-interactive updater for keepasswm-server (stable releases, rolling nightly,
+# pinned tags, PR previews, atomic same-filesystem rollback, and optional SIGTERM reconnect).
 set -eu
 umask 077
 
@@ -12,6 +12,7 @@ BASE_URL="$DEFAULT_BASE_URL"
 INSTALL_PATH="$DEFAULT_INSTALL_PATH"
 TARGET_TAG=""
 PR_NUMBER=""
+NIGHTLY=0
 ROLLBACK=0
 RECONNECT=0
 CHECK_ONLY=0
@@ -59,10 +60,11 @@ Usage: keepasswm-server-update [OPTIONS] [TAG]
 Install or update keepasswm-server non-interactively from GitHub Releases.
 
 Arguments:
-  TAG                          Optional exact release tag (e.g. v0.1.0 or pr-2).
+  TAG                          Optional exact release tag (e.g. v0.1.0, nightly, or pr-2).
                                Omit to install the latest stable release.
 
 Options:
+  --nightly                    Install rolling nightly prerelease from main (tag nightly)
   --pr <N>                     Install PR #<N> preview prerelease (tag pr-<N>)
   --rollback                   Atomically restore <install-path>.prev
   --reconnect                  Send SIGTERM to running keepasswm-server processes after swap
@@ -107,8 +109,8 @@ validate_tag() {
             die "Invalid release tag '${val}': path separators and '..' are forbidden"
             ;;
     esac
-    if ! printf '%s\n' "$val" | LC_ALL=C grep -Eq '^(v[0-9A-Za-z._-]+|pr-[1-9][0-9]*)$'; then
-        die "Invalid release tag '${val}': expected v<version> or pr-<N>"
+    if ! printf '%s\n' "$val" | LC_ALL=C grep -Eq '^(v[0-9A-Za-z._-]+|pr-[1-9][0-9]*|nightly)$'; then
+        die "Invalid release tag '${val}': expected v<version>, nightly, or pr-<N>"
     fi
 }
 
@@ -258,6 +260,11 @@ while [ "$#" -gt 0 ]; do
                 usage
                 exit 0
                 ;;
+            --nightly)
+                NIGHTLY=1
+                shift
+                continue
+                ;;
             --pr)
                 [ "$#" -ge 2 ] || die "--pr requires a pull request number"
                 [ -z "$PR_NUMBER" ] || die "--pr may only be specified once"
@@ -358,17 +365,22 @@ INSTALL_BASE="$(basename "$INSTALL_PATH")"
 PREV_PATH="${INSTALL_PATH}.prev"
 
 if [ "$ROLLBACK" -eq 1 ]; then
-    if [ -n "$PR_NUMBER" ] || [ -n "$TARGET_TAG" ] || [ "$CHECK_ONLY" -eq 1 ] || [ "$FORCE" -eq 1 ]; then
-        die "--rollback cannot be combined with TAG, --pr, --check, or --force"
+    if [ -n "$PR_NUMBER" ] || [ "$NIGHTLY" -eq 1 ] || [ -n "$TARGET_TAG" ] || [ "$CHECK_ONLY" -eq 1 ] || [ "$FORCE" -eq 1 ]; then
+        die "--rollback cannot be combined with TAG, --nightly, --pr, --check, or --force"
     fi
 else
     if [ "$CHECK_ONLY" -eq 1 ] && { [ "$RECONNECT" -eq 1 ] || [ "$FORCE" -eq 1 ]; }; then
         die "--check cannot be combined with --reconnect or --force"
     fi
+    if [ "$NIGHTLY" -eq 1 ] && { [ -n "$PR_NUMBER" ] || [ -n "$TARGET_TAG" ]; }; then
+        die "Cannot combine --nightly with --pr or a positional TAG"
+    fi
     if [ -n "$PR_NUMBER" ] && [ -n "$TARGET_TAG" ]; then
         die "Cannot combine --pr with a positional TAG"
     fi
-    if [ -n "$PR_NUMBER" ]; then
+    if [ "$NIGHTLY" -eq 1 ]; then
+        TARGET_TAG="nightly"
+    elif [ -n "$PR_NUMBER" ]; then
         validate_pr_number "$PR_NUMBER"
         TARGET_TAG="pr-${PR_NUMBER}"
     elif [ -n "$TARGET_TAG" ]; then
@@ -432,7 +444,7 @@ if [ -z "$TARGET_TAG" ]; then
             resolved_tag="${resolved_tag%/}"
             ;;
         *)
-            die "No stable release found at ${BASE_URL}/latest (resolved to ${effective_url}; use --pr <N> for a PR preview)"
+            die "No stable release found at ${BASE_URL}/latest (resolved to ${effective_url}; use --nightly or --pr <N> for a prerelease)"
             ;;
     esac
 

@@ -7,7 +7,6 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use keepasswm_core_sync_protocol::{
     BodyBytes, MIN_KDBX_BYTES, VaultHash, VaultName, VaultStat, validate_kdbx_header,
@@ -20,6 +19,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use time::{Date, Duration, Month, OffsetDateTime, Time, UtcOffset};
 
 /// Directory name inside `--data-dir` holding immutable encrypted backup copies.
 pub const BACKUPS_DIR_NAME: &str = ".backups";
@@ -33,8 +33,11 @@ const STREAM_CHUNK_BYTES: usize = 65_536;
 /// Maximum retry attempts when generating unique temp or backup filenames.
 const MAX_UNIQUE_NAME_ATTEMPTS: u32 = 10_000;
 
-/// Exact ASCII length of managed backup names (`<20d>-<9d>-<4d>-<8hex>.kdbx`).
-const MANAGED_BACKUP_NAME_LEN: usize = 49;
+/// Exact ASCII length of UTC ISO-8601 managed backup names (`YYYY-MM-DD_HH-MM-SS.mmmZ_<8hex>.kdbx`).
+const MANAGED_BACKUP_NAME_LEN: usize = 38;
+
+/// Exact ASCII length of legacy epoch-based managed backup names (`<20d>-<9d>-<4d>-<8hex>.kdbx`).
+const LEGACY_MANAGED_BACKUP_NAME_LEN: usize = 49;
 
 /// Restrictive file mode (`0600`) for vaults, temp files, lock file, and backups.
 const MODE_FILE_0600: Mode = Mode::RUSR.union(Mode::WUSR);
@@ -437,16 +440,13 @@ impl Storage {
         let vault_backup_dir_fd =
             ensure_private_subdir(&self.backups_dir_fd, &vault_backup_dir_name)?;
 
-        let since_epoch = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default();
-        let secs = since_epoch.as_secs();
-        let nanos = since_epoch.subsec_nanos();
+        let max_existing = max_existing_backup_timestamp(&vault_backup_dir_fd)?;
+        let mut ts = next_backup_timestamp(OffsetDateTime::now_utc(), max_existing)?;
         let short_sha8 = format_short_sha8(current_hash.as_bytes());
 
         let mut archived = false;
-        for seq in 0..MAX_UNIQUE_NAME_ATTEMPTS {
-            let backup_name = format!("{secs:020}-{nanos:09}-{seq:04}-{short_sha8}.kdbx");
+        for _ in 0..MAX_UNIQUE_NAME_ATTEMPTS {
+            let backup_name = format_backup_filename(ts, &short_sha8);
             match linkat(
                 &self.dir_fd,
                 vault.as_str(),
@@ -458,7 +458,11 @@ impl Storage {
                     archived = true;
                     break;
                 }
-                Err(Errno::EXIST) => {}
+                Err(Errno::EXIST) => {
+                    ts = ts.checked_add(Duration::MILLISECOND).ok_or_else(|| {
+                        StorageError::Io(io::Error::other("backup timestamp overflow"))
+                    })?;
+                }
                 Err(
                     Errno::XDEV
                     | Errno::MLINK
@@ -476,7 +480,11 @@ impl Storage {
                         archived = true;
                         break;
                     }
-                    Err(CopyBackupError::AlreadyExists) => {}
+                    Err(CopyBackupError::AlreadyExists) => {
+                        ts = ts.checked_add(Duration::MILLISECOND).ok_or_else(|| {
+                            StorageError::Io(io::Error::other("backup timestamp overflow"))
+                        })?;
+                    }
                     Err(CopyBackupError::Other(err)) => return Err(err),
                 },
                 Err(err) => return Err(err.into()),
@@ -496,6 +504,7 @@ impl Storage {
 
     fn prune_backups(&self, vault_backup_dir_fd: &OwnedFd) -> Result<(), StorageError> {
         let mut dir = Dir::read_from(vault_backup_dir_fd)?;
+        dir.rewind();
         let mut backups = BTreeSet::new();
         while let Some(entry_res) = dir.read() {
             let entry = entry_res?;
@@ -620,10 +629,115 @@ enum CopyBackupError {
     Other(StorageError),
 }
 
-/// Returns `true` iff `name` strictly matches `<20d>-<9d>-<4d>-<8hex>.kdbx`.
-fn is_managed_backup_name(name: &str) -> bool {
+fn normalize_backup_timestamp(ts: OffsetDateTime) -> OffsetDateTime {
+    let floored = ts.to_offset(UtcOffset::UTC).max(OffsetDateTime::UNIX_EPOCH);
+    let ms_nanos = u32::from(floored.millisecond()).saturating_mul(1_000_000);
+    floored.replace_nanosecond(ms_nanos).unwrap_or(floored)
+}
+
+fn next_backup_timestamp(
+    now: OffsetDateTime,
+    max_existing: Option<OffsetDateTime>,
+) -> Result<OffsetDateTime, StorageError> {
+    let candidate = normalize_backup_timestamp(now);
+    match max_existing.map(normalize_backup_timestamp) {
+        Some(latest) if candidate <= latest => latest
+            .checked_add(Duration::MILLISECOND)
+            .ok_or_else(|| StorageError::Io(io::Error::other("backup timestamp overflow"))),
+        Some(_) | None => Ok(candidate),
+    }
+}
+
+fn format_backup_filename(ts: OffsetDateTime, short_sha8: &str) -> String {
+    let normalized = normalize_backup_timestamp(ts);
+    let year = normalized.year();
+    let month = u8::from(normalized.month());
+    let day = normalized.day();
+    let hour = normalized.hour();
+    let minute = normalized.minute();
+    let second = normalized.second();
+    let milli = normalized.millisecond();
+    format!(
+        "{year:04}-{month:02}-{day:02}_{hour:02}-{minute:02}-{second:02}.{milli:03}Z_{short_sha8}.kdbx"
+    )
+}
+
+fn max_existing_backup_timestamp(
+    vault_backup_dir_fd: &OwnedFd,
+) -> Result<Option<OffsetDateTime>, StorageError> {
+    let mut dir = Dir::read_from(vault_backup_dir_fd)?;
+    dir.rewind();
+    let mut max_ts: Option<OffsetDateTime> = None;
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res?;
+        if entry.file_type() == FileType::Directory {
+            continue;
+        }
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if let Some(ts) = parse_iso_backup_timestamp(name) {
+            max_ts = Some(match max_ts {
+                Some(prev) => prev.max(ts),
+                None => ts,
+            });
+        }
+    }
+    Ok(max_ts)
+}
+
+fn parse_ascii_digits<T: std::str::FromStr>(slice: &str) -> Option<T> {
+    slice
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| slice.parse().ok())
+        .flatten()
+}
+
+/// Parses the UTC timestamp from a managed backup filename matching
+/// `YYYY-MM-DD_HH-MM-SS.mmmZ_<8hex>.kdbx` (`1970..=9999`).
+fn parse_iso_backup_timestamp(name: &str) -> Option<OffsetDateTime> {
     let bytes = name.as_bytes();
-    if bytes.len() != MANAGED_BACKUP_NAME_LEN || bytes.get(44..49) != Some(b".kdbx") {
+    if bytes.len() != MANAGED_BACKUP_NAME_LEN || bytes.get(33..38) != Some(b".kdbx") {
+        return None;
+    }
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || bytes.get(10) != Some(&b'_')
+        || bytes.get(13) != Some(&b'-')
+        || bytes.get(16) != Some(&b'-')
+        || bytes.get(19) != Some(&b'.')
+        || bytes.get(23) != Some(&b'Z')
+        || bytes.get(24) != Some(&b'_')
+    {
+        return None;
+    }
+    let sha8 = bytes.get(25..33)?;
+    if !sha8.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+
+    let year: i32 = parse_ascii_digits(name.get(0..4)?)?;
+    if year < 1970 {
+        return None;
+    }
+    let month_num: u8 = parse_ascii_digits(name.get(5..7)?)?;
+    let day: u8 = parse_ascii_digits(name.get(8..10)?)?;
+    let hour: u8 = parse_ascii_digits(name.get(11..13)?)?;
+    let minute: u8 = parse_ascii_digits(name.get(14..16)?)?;
+    let second: u8 = parse_ascii_digits(name.get(17..19)?)?;
+    let milli: u16 = parse_ascii_digits(name.get(20..23)?)?;
+
+    let month = Month::try_from(month_num).ok()?;
+    let date = Date::from_calendar_date(year, month, day).ok()?;
+    let time = Time::from_hms_milli(hour, minute, second, milli).ok()?;
+    Some(OffsetDateTime::new_utc(date, time))
+}
+
+/// Returns `true` iff `name` strictly matches the legacy `<20d>-<9d>-<4d>-<8hex>.kdbx` format.
+fn is_legacy_managed_backup_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() != LEGACY_MANAGED_BACKUP_NAME_LEN || bytes.get(44..49) != Some(b".kdbx") {
         return false;
     }
     let Some(secs) = bytes.get(0..20) else {
@@ -646,6 +760,13 @@ fn is_managed_backup_name(name: &str) -> bool {
         && nanos.iter().all(u8::is_ascii_digit)
         && seq.iter().all(u8::is_ascii_digit)
         && sha8.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Returns `true` iff `name` strictly matches either the current UTC ISO-8601 format
+/// (`YYYY-MM-DD_HH-MM-SS.mmmZ_<8hex>.kdbx`) or the legacy epoch format
+/// (`<20d>-<9d>-<4d>-<8hex>.kdbx`).
+fn is_managed_backup_name(name: &str) -> bool {
+    parse_iso_backup_timestamp(name).is_some() || is_legacy_managed_backup_name(name)
 }
 
 /// Maximum consecutive `EINTR` retries before surfacing the interruption error.
@@ -1152,17 +1273,21 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, PutOutcome::Conflict(s1));
 
-        // Seed an admin-created subdirectory and custom .kdbx file inside .backups/personal.kdbx.d/
-        // to prove prune_backups ignores both and never fails with EISDIR.
+        // Seed an admin-created subdirectory, custom .kdbx file, and a legacy managed backup
+        // inside .backups/personal.kdbx.d/ to prove prune_backups ignores admin files, never
+        // fails with EISDIR, and cleanly prunes legacy epoch backups first.
         let vault_bak_dir = dir.path().join(BACKUPS_DIR_NAME).join("personal.kdbx.d");
         std::fs::create_dir_all(vault_bak_dir.join("keep.kdbx")).unwrap();
         std::fs::write(vault_bak_dir.join("manual.kdbx"), b"admin-note").unwrap();
+        let legacy_backup = "00000000001766700000-123456789-0000-deadbeef.kdbx";
+        std::fs::write(vault_bak_dir.join(legacy_backup), b"legacy-backup").unwrap();
 
-        // 5 sequential updates retain exactly 3 managed backups (oldest pruned) with matching short sha8.
+        // 5 sequential updates retain exactly 3 newest managed backups (legacy + oldest pruned)
+        // in strict chronological order with matching short sha8 suffixes.
         let mut prev_hash = s1.sha256();
-        let mut last_archived_prefix = String::new();
+        let mut archived_prefixes = Vec::new();
         for i in 2..=6u8 {
-            last_archived_prefix = prev_hash.unwrap().to_hex_string()[..8].to_owned();
+            archived_prefixes.push(prev_hash.unwrap().to_hex_string()[..8].to_owned());
             let bytes = sample_kdbx(&[b'v', i]);
             let mut cur = Cursor::new(&bytes);
             let PutOutcome::Committed(st) = store
@@ -1173,29 +1298,34 @@ mod tests {
             };
             prev_hash = st.sha256();
         }
-        assert_eq!(
-            format_short_sha8(&[
-                0x01, 0x23, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0
-            ]),
-            "0123abcd"
-        );
 
         assert!(vault_bak_dir.join("keep.kdbx").is_dir());
         assert!(vault_bak_dir.join("manual.kdbx").is_file());
+        assert!(
+            !vault_bak_dir.join(legacy_backup).exists(),
+            "legacy managed backup should be pruned first"
+        );
 
-        let managed_backup_files: Vec<_> = std::fs::read_dir(&vault_bak_dir)
+        let mut managed_backup_files: Vec<_> = std::fs::read_dir(&vault_bak_dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .filter(|name| is_managed_backup_name(name))
             .collect();
+        managed_backup_files.sort();
         assert_eq!(managed_backup_files.len(), 3);
-        assert!(
-            managed_backup_files
-                .iter()
-                .any(|name| name.contains(&last_archived_prefix)),
-            "backup filename should include archived short sha8 {last_archived_prefix}: {managed_backup_files:?}"
-        );
+        for (name, expected_prefix) in managed_backup_files
+            .iter()
+            .zip(archived_prefixes.iter().skip(2))
+        {
+            assert!(
+                parse_iso_backup_timestamp(name).is_some(),
+                "expected UTC ISO-8601 backup filename, got: {name}"
+            );
+            assert!(
+                name.ends_with(&format!("_{expected_prefix}.kdbx")),
+                "expected backup {name} to correspond to archived sha8 {expected_prefix}"
+            );
+        }
 
         // open_for_get reads latest bytes matching sha256.
         let mut snap = store.open_for_get(&vault).unwrap();
@@ -1206,35 +1336,151 @@ mod tests {
     }
 
     #[test]
+    fn backup_timestamp_normalization_formatting_and_monotonic_stepping() {
+        assert_eq!(
+            format_short_sha8(&[
+                0x01, 0x23, 0xab, 0xcd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0
+            ]),
+            "0123abcd"
+        );
+        let non_utc = OffsetDateTime::new_in_offset(
+            Date::from_calendar_date(2026, Month::December, 29).unwrap(),
+            Time::from_hms_nano(23, 30, 15, 482_987_654).unwrap(),
+            UtcOffset::from_hms(2, 0, 0).unwrap(),
+        );
+        let normalized = normalize_backup_timestamp(non_utc);
+        assert_eq!(normalized.offset(), UtcOffset::UTC);
+        assert_eq!(normalized.hour(), 21);
+        assert_eq!(normalized.nanosecond(), 482_000_000);
+        assert_eq!(
+            format_backup_filename(non_utc, "a1b2c3d4"),
+            "2026-12-29_21-30-15.482Z_a1b2c3d4.kdbx"
+        );
+
+        let pre_epoch = OffsetDateTime::new_utc(
+            Date::from_calendar_date(1969, Month::December, 31).unwrap(),
+            Time::from_hms_milli(23, 59, 59, 999).unwrap(),
+        );
+        assert_eq!(
+            normalize_backup_timestamp(pre_epoch),
+            OffsetDateTime::UNIX_EPOCH
+        );
+        assert_eq!(
+            format_backup_filename(OffsetDateTime::UNIX_EPOCH, "00000000"),
+            "1970-01-01_00-00-00.000Z_00000000.kdbx"
+        );
+
+        // Monotonic stepping: advances +1ms on equal or older timestamps, preserves newer ones.
+        let t1 = next_backup_timestamp(normalized, None).unwrap();
+        assert_eq!(t1, normalized);
+        let t2 = next_backup_timestamp(normalized, Some(t1)).unwrap();
+        assert_eq!(t2, t1 + Duration::MILLISECOND);
+        let earlier = normalized - Duration::MINUTE;
+        let t3 = next_backup_timestamp(earlier, Some(t2)).unwrap();
+        assert_eq!(t3, t2 + Duration::MILLISECOND);
+        let later = t3 + Duration::SECOND;
+        assert_eq!(next_backup_timestamp(later, Some(t3)).unwrap(), later);
+
+        // Lexicographical sort matches chronological order across legacy and ISO-8601 names.
+        let legacy = "00000000001798579800-123456789-0000-ffffffff.kdbx";
+        let iso1 = format_backup_filename(t1, "ffffffff");
+        let iso2 = format_backup_filename(t2, "00000000");
+        assert!(legacy < iso1.as_str());
+        assert!(iso1 < iso2);
+
+        // End-to-end monotonic stepping against an existing future backup while ignoring
+        // a directory whose name looks like an ISO backup.
+        let dir = TempDir::new().unwrap();
+        let store = Storage::open(dir.path(), 5, BodyBytes::new(1024 * 1024).unwrap()).unwrap();
+        let vault = vname("clock.kdbx");
+        let v1 = sample_kdbx(b"clock-v1");
+        let mut cur = Cursor::new(&v1);
+        let PutOutcome::Committed(s1) = store.put_vault(&vault, None, blen(&v1), &mut cur).unwrap()
+        else {
+            panic!("expected committed");
+        };
+        let bak_dir = dir.path().join(BACKUPS_DIR_NAME).join("clock.kdbx.d");
+        std::fs::create_dir_all(bak_dir.join("2099-12-31_23-59-59.000Z_ffffffff.kdbx")).unwrap();
+        std::fs::write(
+            bak_dir.join("2099-01-01_00-00-00.000Z_deadbeef.kdbx"),
+            b"existing-future",
+        )
+        .unwrap();
+
+        let v2 = sample_kdbx(b"clock-v2");
+        let mut cur = Cursor::new(&v2);
+        let PutOutcome::Committed(_) = store
+            .put_vault(&vault, s1.sha256(), blen(&v2), &mut cur)
+            .unwrap()
+        else {
+            panic!("expected committed");
+        };
+        let expected_stepped = format!(
+            "2099-01-01_00-00-00.001Z_{}.kdbx",
+            &s1.sha256().unwrap().to_hex_string()[..8]
+        );
+        assert!(
+            bak_dir.join(&expected_stepped).is_file(),
+            "expected monotonically stepped backup {expected_stepped}"
+        );
+    }
+
+    #[test]
     fn managed_backup_name_validation_rejects_malformed_names() {
+        let valid_iso = "2026-12-29_21-30-15.482Z_a1b2c3d4.kdbx";
+        let parsed = parse_iso_backup_timestamp(valid_iso).unwrap();
+        assert_eq!(parsed.year(), 2026);
+        assert_eq!(parsed.month(), Month::December);
+        assert_eq!(parsed.day(), 29);
+        assert_eq!(parsed.hour(), 21);
+        assert_eq!(parsed.minute(), 30);
+        assert_eq!(parsed.second(), 15);
+        assert_eq!(parsed.millisecond(), 482);
+        assert!(is_managed_backup_name(valid_iso));
+        assert!(is_managed_backup_name(
+            "1970-01-01_00-00-00.000Z_01234567.kdbx"
+        ));
         assert!(is_managed_backup_name(
             "00000000001766700000-123456789-0000-deadbeef.kdbx"
         ));
-        assert!(!is_managed_backup_name("manual.kdbx"));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000_123456789-0000-deadbeef.kdbx"
-        ));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000-123456789_0000-deadbeef.kdbx"
-        ));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000-123456789-0000_deadbeef.kdbx"
-        ));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000-123456789-0000-DEADBEEF.kdbx"
-        ));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000-123456789-0000-deadbeef.KDBX"
-        ));
-        assert!(!is_managed_backup_name(
-            "0000000000176670000a-123456789-0000-deadbeef.kdbx"
-        ));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000-12345678a-0000-deadbeef.kdbx"
-        ));
-        assert!(!is_managed_backup_name(
-            "00000000001766700000-123456789-000a-deadbeef.kdbx"
-        ));
+
+        for bad in [
+            "manual.kdbx",
+            // Bad suffix / length
+            "2026-12-29_21-30-15.482Z_a1b2c3d4.KDBX",
+            "2026-12-29_21-30-15.482Z_a1b2c3d4.kdbx.bak",
+            // Bad separators (every single fixed separator position)
+            "2026_12-29_21-30-15.482Z_a1b2c3d4.kdbx",
+            "2026-12_29_21-30-15.482Z_a1b2c3d4.kdbx",
+            "2026-12-29T21-30-15.482Z_a1b2c3d4.kdbx",
+            "2026-12-29_21:30-15.482Z_a1b2c3d4.kdbx",
+            "2026-12-29_21-30:15.482Z_a1b2c3d4.kdbx",
+            "2026-12-29_21-30-15-482Z_a1b2c3d4.kdbx",
+            "2026-12-29_21-30-15.482z_a1b2c3d4.kdbx",
+            "2026-12-29_21-30-15.482Z-a1b2c3d4.kdbx",
+            // Bad hex / non-digit / pre-1970 / impossible calendar date or time
+            "2026-12-29_21-30-15.482Z_A1B2C3D4.kdbx",
+            "2026-12-29_21-30-15.482Z_a1b2c3dg.kdbx",
+            "+026-12-29_21-30-15.482Z_a1b2c3d4.kdbx",
+            "1969-12-31_23-59-59.999Z_a1b2c3d4.kdbx",
+            "2026-02-30_21-30-15.482Z_a1b2c3d4.kdbx",
+            "2026-13-01_21-30-15.482Z_a1b2c3d4.kdbx",
+            "2026-12-29_24-00-00.000Z_a1b2c3d4.kdbx",
+            "2026-12-29_21-60-00.000Z_a1b2c3d4.kdbx",
+            "2026-12-29_21-30-60.000Z_a1b2c3d4.kdbx",
+            // Malformed legacy names
+            "00000000001766700000_123456789-0000-deadbeef.kdbx",
+            "00000000001766700000-123456789_0000-deadbeef.kdbx",
+            "00000000001766700000-123456789-0000_deadbeef.kdbx",
+            "00000000001766700000-123456789-0000-DEADBEEF.kdbx",
+            "00000000001766700000-123456789-0000-deadbeef.KDBX",
+            "0000000000176670000a-123456789-0000-deadbeef.kdbx",
+            "00000000001766700000-12345678a-0000-deadbeef.kdbx",
+            "00000000001766700000-123456789-000a-deadbeef.kdbx",
+        ] {
+            assert!(!is_managed_backup_name(bad), "expected rejection for {bad}");
+        }
     }
 
     #[test]

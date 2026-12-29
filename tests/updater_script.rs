@@ -495,8 +495,15 @@ fn invalid_and_traversal_tags_rejected_before_network_call() {
         &["--pr", "../2"],
         &["--pr", "12\n34"],
         &["--pr", "2", "v0.1.0"],
+        &["--nightly", "--pr", "2"],
+        &["--pr", "2", "--nightly"],
+        &["--nightly", "v0.1.0"],
+        &["--nightly", "nightly"],
+        &["--nightly", "--rollback"],
+        &["--rollback", "--nightly"],
         &["--rollback", "v0.1.0"],
         &["--check", "--reconnect"],
+        &["--nightly", "--check", "--reconnect"],
     ];
 
     for args in bad_tag_cases {
@@ -1007,5 +1014,113 @@ fn auto_release_wm_tag_works_end_to_end() {
     assert_eq!(
         String::from_utf8_lossy(&ver.stdout).trim(),
         "keepasswm-server 0.1.0 (wm.13)"
+    );
+}
+
+#[test]
+fn nightly_flag_and_tag_work_end_to_end() {
+    let tar_stable = build_tarball_from_bytes(&fake_server_script("0.1.0 (5db1385)"));
+    let tar_nightly_1 = build_tarball_from_bytes(&fake_server_script("0.1.0 (a1b2c3d)"));
+
+    let mut routes = BTreeMap::new();
+    routes.insert(
+        "/releases/latest".to_owned(),
+        RouteResponse::Redirect("/releases/tag/v0.1.0".to_owned()),
+    );
+    add_release_routes(&mut routes, "v0.1.0", &tar_stable, None);
+    add_release_routes(&mut routes, "nightly", &tar_nightly_1, None);
+    let server = MockReleaseServer::start(routes);
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+
+    // 1. Install stable v0.1.0 first.
+    let stable = run_updater(&install_path, Some(&server.base_url), &[], &[]);
+    assert!(
+        stable.status.success(),
+        "stable install failed: {}",
+        String::from_utf8_lossy(&stable.stderr)
+    );
+
+    // 2. Dry-run --check --nightly reports update available without changing binary.
+    let check_nightly = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["--check", "--nightly"],
+        &[],
+    );
+    assert!(check_nightly.status.success());
+    let check_stdout = String::from_utf8_lossy(&check_nightly.stdout);
+    assert!(
+        check_stdout.contains("Target:    nightly")
+            && check_stdout.contains("Status:    update available"),
+        "unexpected --check --nightly stdout: {check_stdout}"
+    );
+
+    // 3. Upgrade to rolling nightly via --nightly shows distinct commit SHAs in version diff.
+    let nightly_out = run_updater(&install_path, Some(&server.base_url), &["--nightly"], &[]);
+    assert!(
+        nightly_out.status.success(),
+        "--nightly install failed: {}",
+        String::from_utf8_lossy(&nightly_out.stderr)
+    );
+    let nightly_stdout = String::from_utf8_lossy(&nightly_out.stdout);
+    assert!(
+        nightly_stdout.contains(
+            "keepasswm-server 0.1.0 (5db1385) -> keepasswm-server 0.1.0 (a1b2c3d) (nightly,"
+        ),
+        "unexpected --nightly stdout: {nightly_stdout}"
+    );
+
+    // 4. Positional `nightly` tag is accepted and idempotent when already up to date.
+    let positional_nightly = run_updater(&install_path, Some(&server.base_url), &["nightly"], &[]);
+    assert!(positional_nightly.status.success());
+    assert!(
+        String::from_utf8_lossy(&positional_nightly.stdout).contains("Already up to date"),
+        "expected Already up to date for positional nightly tag"
+    );
+
+    // 5. Rolling nightly update (new binary published under the same `nightly` tag).
+    let tar_nightly_2 = build_tarball_from_bytes(&fake_server_script("0.1.0 (f0e1d2c)"));
+    let mut routes_next = BTreeMap::new();
+    add_release_routes(&mut routes_next, "nightly", &tar_nightly_2, None);
+    let server_next = MockReleaseServer::start(routes_next);
+
+    let nightly_upgrade = run_updater(
+        &install_path,
+        Some(&server_next.base_url),
+        &["--nightly"],
+        &[],
+    );
+    assert!(
+        nightly_upgrade.status.success(),
+        "rolling --nightly upgrade failed: {}",
+        String::from_utf8_lossy(&nightly_upgrade.stderr)
+    );
+    let upgrade_stdout = String::from_utf8_lossy(&nightly_upgrade.stdout);
+    assert!(
+        upgrade_stdout.contains(
+            "keepasswm-server 0.1.0 (a1b2c3d) -> keepasswm-server 0.1.0 (f0e1d2c) (nightly,"
+        ),
+        "unexpected rolling --nightly stdout: {upgrade_stdout}"
+    );
+
+    // 6. /releases/latest redirecting to `nightly` must still be rejected as non-stable.
+    let mut bad_latest_routes = BTreeMap::new();
+    bad_latest_routes.insert(
+        "/releases/latest".to_owned(),
+        RouteResponse::Redirect("/releases/tag/nightly".to_owned()),
+    );
+    bad_latest_routes.insert(
+        "/releases/tag/nightly".to_owned(),
+        RouteResponse::Ok(b"ok\n".to_vec()),
+    );
+    let bad_latest_server = MockReleaseServer::start(bad_latest_routes);
+    let bad_latest = run_updater(&install_path, Some(&bad_latest_server.base_url), &[], &[]);
+    assert!(!bad_latest.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_latest.stderr).contains("non-stable tag 'nightly'"),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&bad_latest.stderr)
     );
 }
