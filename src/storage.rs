@@ -218,8 +218,12 @@ impl Storage {
 
         let backups_dir_fd = ensure_private_subdir(&dir_fd, BACKUPS_DIR_NAME)?;
 
-        // Fail fast if an attacker replaced the lock file with a symlink or special file.
-        let _startup_lock_check = open_lock_file(&dir_fd)?;
+        // Fail fast if an attacker replaced the lock file with a symlink or special file,
+        // then sweep any unlocked stale `.tmp-*.part` files left by crashed/SIGTERM'd sessions.
+        let startup_lock_fd = open_lock_file(&dir_fd)?;
+        retry_intr(|| flock(&startup_lock_fd, FlockOperation::LockExclusive))?;
+        sweep_stale_temp_files(&dir_fd)?;
+        drop(startup_lock_fd);
 
         Ok(Self {
             data_dir: canonical_dir,
@@ -352,8 +356,9 @@ impl Storage {
                 if expected_sha256.is_some() {
                     return Ok(PutOutcome::Conflict(VaultStat::Missing));
                 }
+                retry_intr(|| fsync(&tmp_file))?;
                 let committed =
-                    self.commit_temp_file(&mut tmp_guard, &tmp_file, vault, new_hash)?;
+                    self.commit_synced_temp_file(&mut tmp_guard, &tmp_file, vault, new_hash, None)?;
                 on_committed(committed);
                 Ok(PutOutcome::Committed(committed))
             }
@@ -379,7 +384,11 @@ impl Storage {
                     return Ok(PutOutcome::Unchanged(current_stat));
                 }
 
-                let backup_dir_to_prune = if self.keep_backups > 0 {
+                // Fsync the staged replacement BEFORE creating a backup link, so a failing
+                // fsync (e.g. ENOSPC) never creates duplicate backups or evicts genuine history.
+                retry_intr(|| fsync(&tmp_file))?;
+
+                let archived_backup = if self.keep_backups > 0 {
                     Some(self.archive_backup(
                         vault,
                         &mut current_file,
@@ -390,13 +399,18 @@ impl Storage {
                     None
                 };
 
-                let committed =
-                    self.commit_temp_file(&mut tmp_guard, &tmp_file, vault, new_hash)?;
+                let committed = self.commit_synced_temp_file(
+                    &mut tmp_guard,
+                    &tmp_file,
+                    vault,
+                    new_hash,
+                    archived_backup.as_ref(),
+                )?;
 
                 // Prune older backups ONLY after the new vault version is durably committed,
                 // so a failed commit never permanently drops historical backup copies.
-                if let Some(vault_backup_dir_fd) = backup_dir_to_prune {
-                    let _ = self.prune_backups(&vault_backup_dir_fd);
+                if let Some(archived) = archived_backup {
+                    let _ = self.prune_backups(&archived.dir_fd);
                 }
 
                 on_committed(committed);
@@ -405,15 +419,21 @@ impl Storage {
         }
     }
 
-    fn commit_temp_file(
+    fn commit_synced_temp_file(
         &self,
         tmp_guard: &mut TempFileGuard<'_>,
         tmp_file: &File,
         vault: &VaultName,
         new_hash: VaultHash,
+        pending_backup: Option<&ArchivedBackup>,
     ) -> Result<VaultStat, StorageError> {
-        retry_intr(|| fsync(tmp_file))?;
-        renameat(&self.dir_fd, &tmp_guard.name, &self.dir_fd, vault.as_str())?;
+        if let Err(err) = renameat(&self.dir_fd, &tmp_guard.name, &self.dir_fd, vault.as_str()) {
+            if let Some(backup) = pending_backup {
+                let _ = unlinkat(&backup.dir_fd, &backup.name, AtFlags::empty());
+                let _ = retry_intr(|| fsync(&backup.dir_fd));
+            }
+            return Err(err.into());
+        }
         tmp_guard.disarm();
         retry_intr(|| fsync(&self.dir_fd))?;
 
@@ -435,7 +455,7 @@ impl Storage {
         current_file: &mut File,
         current_size: u64,
         current_hash: VaultHash,
-    ) -> Result<OwnedFd, StorageError> {
+    ) -> Result<ArchivedBackup, StorageError> {
         let vault_backup_dir_name = format!("{}.d", vault.as_str());
         let vault_backup_dir_fd =
             ensure_private_subdir(&self.backups_dir_fd, &vault_backup_dir_name)?;
@@ -444,7 +464,7 @@ impl Storage {
         let mut ts = next_backup_timestamp(OffsetDateTime::now_utc(), max_existing)?;
         let short_sha8 = format_short_sha8(current_hash.as_bytes());
 
-        let mut archived = false;
+        let mut archived_name: Option<String> = None;
         for _ in 0..MAX_UNIQUE_NAME_ATTEMPTS {
             let backup_name = format_backup_filename(ts, &short_sha8);
             match linkat(
@@ -455,7 +475,7 @@ impl Storage {
                 AtFlags::empty(),
             ) {
                 Ok(()) => {
-                    archived = true;
+                    archived_name = Some(backup_name);
                     break;
                 }
                 Err(Errno::EXIST) => {
@@ -477,7 +497,7 @@ impl Storage {
                     current_size,
                 ) {
                     Ok(()) => {
-                        archived = true;
+                        archived_name = Some(backup_name);
                         break;
                     }
                     Err(CopyBackupError::AlreadyExists) => {
@@ -491,15 +511,18 @@ impl Storage {
             }
         }
 
-        if !archived {
+        let Some(name) = archived_name else {
             return Err(StorageError::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "could not allocate unique backup filename",
             )));
-        }
+        };
 
         retry_intr(|| fsync(&vault_backup_dir_fd))?;
-        Ok(vault_backup_dir_fd)
+        Ok(ArchivedBackup {
+            dir_fd: vault_backup_dir_fd,
+            name,
+        })
     }
 
     fn prune_backups(&self, vault_backup_dir_fd: &OwnedFd) -> Result<(), StorageError> {
@@ -577,6 +600,11 @@ struct FileLockGuard {
     _fd: OwnedFd,
 }
 
+struct ArchivedBackup {
+    dir_fd: OwnedFd,
+    name: String,
+}
+
 struct TempFileGuard<'dir> {
     dir_fd: &'dir OwnedFd,
     name: String,
@@ -591,13 +619,15 @@ impl<'dir> TempFileGuard<'dir> {
             let name = format!("{prefix}-{pid}-{seq}.part");
             match retry_intr(|| openat(dir_fd, &name, FLAGS_CREATE_TEMP, MODE_FILE_0600)) {
                 Ok(fd) => {
-                    // Enforce 0600 regardless of process umask.
-                    retry_intr(|| fchmod(&fd, MODE_FILE_0600))?;
                     let guard = Self {
                         dir_fd,
                         name,
                         disarmed: false,
                     };
+                    // Enforce 0600 regardless of process umask and hold an exclusive flock on
+                    // the temp file so startup sweeps never unlink an active upload.
+                    retry_intr(|| fchmod(&fd, MODE_FILE_0600))?;
+                    retry_intr(|| flock(&fd, FlockOperation::NonBlockingLockExclusive))?;
                     return Ok((guard, File::from(fd)));
                 }
                 Err(Errno::EXIST) => {}
@@ -789,7 +819,8 @@ pub(crate) fn read_retry_intr<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Re
 
 fn ensure_private_subdir(parent_fd: &OwnedFd, name: &str) -> Result<OwnedFd, StorageError> {
     match mkdirat(parent_fd, name, MODE_DIR_0700) {
-        Ok(()) | Err(Errno::EXIST) => {}
+        Ok(()) => retry_intr(|| fsync(parent_fd))?,
+        Err(Errno::EXIST) => {}
         Err(err) => return Err(err.into()),
     }
 
@@ -820,6 +851,67 @@ fn open_lock_file(dir_fd: &OwnedFd) -> Result<OwnedFd, StorageError> {
         retry_intr(|| fchmod(&fd, MODE_FILE_0600))?;
     }
     Ok(fd)
+}
+
+/// Returns `true` iff `name` strictly matches a managed upload temp filename
+/// (`.tmp-<pid>-<seq>.part`).
+fn is_managed_temp_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(".tmp-")
+        .and_then(|s| s.strip_suffix(".part"))
+    else {
+        return false;
+    };
+    let Some((pid, seq)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && !seq.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && seq.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Removes stale `.tmp-<pid>-<seq>.part` files in `dir_fd` whose per-file `flock`
+/// is no longer held by any live upload process.
+///
+/// Callers MUST hold an exclusive `flock` on `.keepasswm-server.lock` so no concurrent
+/// session is inside the `openat` -> `flock` temp-file creation window.
+fn sweep_stale_temp_files(dir_fd: &OwnedFd) -> Result<(), StorageError> {
+    let mut dir = Dir::read_from(dir_fd)?;
+    dir.rewind();
+    let mut candidates = Vec::new();
+    while let Some(entry_res) = dir.read() {
+        let entry = entry_res?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if is_managed_temp_name(name) {
+            candidates.push(name.to_owned());
+        }
+    }
+
+    for name in candidates {
+        let fd = match retry_intr(|| openat(dir_fd, &name, FLAGS_OPEN_VAULT_RO, Mode::empty())) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
+            Err(err) => return Err(err.into()),
+        };
+        let st = fstat(&fd)?;
+        if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+            continue;
+        }
+        match retry_intr(|| flock(&fd, FlockOperation::NonBlockingLockExclusive)) {
+            Ok(()) => match unlinkat(dir_fd, &name, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(err) => return Err(err.into()),
+            },
+            Err(Errno::WOULDBLOCK) => {
+                // Live upload still holds this temp file's flock; leave it untouched.
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    Ok(())
 }
 
 /// Validates the leading 12-byte KDBX header before creating a temp file on disk;
@@ -865,8 +957,15 @@ fn stream_validated_kdbx_into_temp<'dir, R: Read>(
         return Err(StorageError::InvalidKdbx);
     }
 
-    let (tmp_guard, mut tmp_file) =
-        TempFileGuard::create(dir_fd, ".tmp").map_err(promote_to_stream_io)?;
+    // Hold a brief shared lock on `.keepasswm-server.lock` across temp creation + per-file
+    // flock so a concurrent startup sweep (which holds the exclusive lock) can never observe
+    // a newly created temp file before its per-file flock is acquired.
+    let (tmp_guard, mut tmp_file) = {
+        let lock_fd = open_lock_file(dir_fd).map_err(promote_to_stream_io)?;
+        retry_intr(|| flock(&lock_fd, FlockOperation::LockShared))
+            .map_err(|e| promote_to_stream_io(e.into()))?;
+        TempFileGuard::create(dir_fd, ".tmp").map_err(promote_to_stream_io)?
+    };
     let mut hasher = Sha256::new();
     hasher.update(header);
     tmp_file
@@ -1747,5 +1846,159 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp"))
             .collect();
         assert!(tmp_leftovers.is_empty());
+    }
+
+    #[test]
+    fn failed_rename_removes_newly_archived_backup_and_preserves_older_history() {
+        let dir = TempDir::new().unwrap();
+        let store = Storage::open(dir.path(), 3, BodyBytes::new(1024 * 1024).unwrap()).unwrap();
+        let vault = vname("rollback.kdbx");
+
+        // Commit v1, then v2 so one genuine historical backup (v1) exists.
+        let v1 = sample_kdbx(b"history-v1");
+        let mut cur = Cursor::new(&v1);
+        let PutOutcome::Committed(s1) = store.put_vault(&vault, None, blen(&v1), &mut cur).unwrap()
+        else {
+            panic!("expected v1 committed");
+        };
+        let v2 = sample_kdbx(b"history-v2");
+        let mut cur = Cursor::new(&v2);
+        let PutOutcome::Committed(s2) = store
+            .put_vault(&vault, s1.sha256(), blen(&v2), &mut cur)
+            .unwrap()
+        else {
+            panic!("expected v2 committed");
+        };
+
+        let bak_dir = dir.path().join(BACKUPS_DIR_NAME).join("rollback.kdbx.d");
+        let backups_before: Vec<_> = std::fs::read_dir(&bak_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(backups_before.len(), 1);
+
+        // Archive a backup of v2, then simulate a pre-rename failure (missing temp file -> ENOENT).
+        let (mut current_file, current_size, _) =
+            store.open_vault_readonly(&vault).unwrap().unwrap();
+        let archived = store
+            .archive_backup(
+                &vault,
+                &mut current_file,
+                current_size,
+                s2.sha256().unwrap(),
+            )
+            .unwrap();
+        assert!(bak_dir.join(&archived.name).is_file());
+
+        let (mut tmp_guard, tmp_file) = TempFileGuard::create(&store.dir_fd, ".tmp").unwrap();
+        std::fs::remove_file(dir.path().join(&tmp_guard.name)).unwrap();
+
+        let err = store.commit_synced_temp_file(
+            &mut tmp_guard,
+            &tmp_file,
+            &vault,
+            VaultHash::from_bytes([0xAB; 32]),
+            Some(&archived),
+        );
+        assert!(matches!(err, Err(StorageError::Io(_))));
+
+        // Newly created backup link must have been unlinked; original v1 backup remains intact.
+        assert!(
+            !bak_dir.join(&archived.name).exists(),
+            "backup link created before a failed rename must be removed"
+        );
+        let backups_after: Vec<_> = std::fs::read_dir(&bak_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(backups_after, backups_before);
+    }
+
+    #[test]
+    fn startup_sweeps_unlocked_stale_temp_files_without_touching_live_uploads_or_vaults() {
+        // Validate strict temp-file matcher first.
+        assert!(is_managed_temp_name(".tmp-123-0.part"));
+        assert!(is_managed_temp_name(".tmp-999999-42.part"));
+        for bad in [
+            "vault.kdbx",
+            LOCK_FILE_NAME,
+            BACKUPS_DIR_NAME,
+            ".tmp-.part",
+            ".tmp-123.part",
+            ".tmp-123-.part",
+            ".tmp--0.part",
+            ".tmp-abc-0.part",
+            ".tmp-123-def.part",
+            ".tmp-123-0.part.extra",
+            ".other-123-0.part",
+            "tmp-123-0.part",
+        ] {
+            assert!(
+                !is_managed_temp_name(bad),
+                "expected rejection for non-managed temp name: {bad}"
+            );
+        }
+
+        let dir = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let outside_secret = outside.path().join("do-not-touch.txt");
+        std::fs::write(&outside_secret, b"keep-outside").unwrap();
+
+        let store = Storage::open(dir.path(), 2, BodyBytes::new(1024 * 1024).unwrap()).unwrap();
+        let vault = vname("live.kdbx");
+        let v1 = sample_kdbx(b"vault-v1");
+        let mut cur = Cursor::new(&v1);
+        store.put_vault(&vault, None, blen(&v1), &mut cur).unwrap();
+
+        // Seed stale unlocked temp files (as left behind after SIGTERM/SIGKILL).
+        let stale_a = dir.path().join(".tmp-42424-0.part");
+        let stale_b = dir.path().join(".tmp-99999-7.part");
+        std::fs::write(&stale_a, b"stale-partial-a").unwrap();
+        std::fs::write(&stale_b, b"stale-partial-b").unwrap();
+
+        // Seed a symlink, a directory, and an unrelated dotfile whose names resemble temp files.
+        let sym_tmp = dir.path().join(".tmp-55555-0.part");
+        symlink(&outside_secret, &sym_tmp).unwrap();
+        let dir_tmp = dir.path().join(".tmp-66666-0.part");
+        std::fs::create_dir(&dir_tmp).unwrap();
+        let other_dot = dir.path().join(".keep-me.part");
+        std::fs::write(&other_dot, b"keep-dot").unwrap();
+
+        // Create an active locked temp file (simulating a concurrent upload in progress).
+        let (mut active_guard, active_file) = TempFileGuard::create(&store.dir_fd, ".tmp").unwrap();
+        let active_path = dir.path().join(&active_guard.name);
+        assert!(active_path.is_file());
+
+        // Opening a second Storage session sweeps stale unlocked temp files only.
+        let _store2 = Storage::open(dir.path(), 2, BodyBytes::new(1024 * 1024).unwrap()).unwrap();
+        assert!(!stale_a.exists(), "stale temp file A should be swept");
+        assert!(!stale_b.exists(), "stale temp file B should be swept");
+        assert!(
+            active_path.is_file(),
+            "live flock-held upload temp file must not be swept"
+        );
+        assert!(dir.path().join("live.kdbx").is_file());
+        assert!(dir.path().join(BACKUPS_DIR_NAME).is_dir());
+        assert!(dir.path().join(LOCK_FILE_NAME).is_file());
+        assert!(other_dot.is_file());
+        assert!(
+            dir_tmp.is_dir(),
+            "directory with temp name must not be unlinked"
+        );
+        assert!(sym_tmp.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&outside_secret).unwrap(), b"keep-outside");
+
+        // Simulate SIGTERM killing the uploader (disarm guard so Drop skips unlink, close File
+        // so the kernel releases its flock), then confirm the next startup sweeps it.
+        active_guard.disarm();
+        drop(active_guard);
+        drop(active_file);
+        assert!(active_path.is_file());
+
+        let _store3 = Storage::open(dir.path(), 2, BodyBytes::new(1024 * 1024).unwrap()).unwrap();
+        assert!(
+            !active_path.exists(),
+            "abandoned temp file must be swept once its flock is released"
+        );
     }
 }
