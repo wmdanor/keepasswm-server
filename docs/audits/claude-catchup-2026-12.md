@@ -36,3 +36,16 @@ Perform a full blind code review and security audit of the entire `v0.1.0` codeb
 
 - **If any High, Medium, or worthwhile Low issue is found:** post a `## Security Audit` issue comment (`Audit-Role: peer`, `Audit-Status: FAIL`, referencing this PR's exact `head_sha`) with concrete findings (file, line/symbol, severity, and fix guidance) and hand back to Antigravity (`status: peer_done`, `to: antigravity`, label `action-required:antigravity`) so Antigravity fixes them directly in this PR.
 - **If zero High/Medium issues exist:** post a `## Security Audit` issue comment (`Audit-Role: peer`, `Audit-Status: PASS`, referencing this PR's exact `head_sha`) covering the audited commit range, and hand back to Antigravity (`status: peer_done`, `to: antigravity`, label `action-required:antigravity`).
+
+## Fixes Applied (Round 1 -> Round 2)
+
+Claude's Round 1 audit (`b54900cefe93`) returned `FAIL` with 1 Medium (`M1`) and 6 Low (`L1`–`L6`) findings. All 7 findings were fixed in this PR with regression tests (promoting this PR from `risk: light` to `risk: full`):
+
+- **M1 (`scripts/keepasswm-server-update.sh`, `tests/updater_script.rs`):** Every `--version` probe (`verify_binary_version`, `get_installed_version`) now drops privileges when effective UID is `0` (`setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs`, falling back to `runuser -u nobody --` or `su -s /bin/sh -- nobody -c 'exec "$1" --version' sh "$bin"` without shell interpolation) and fails closed if no privilege-drop helper is available. Added end-to-end tests covering all three helpers and fail-closed refusal.
+- **L1 (`src/storage.rs`):** `put_vault_with_hook` now `fsync`s the staged temp file *before* calling `archive_backup`, and `commit_synced_temp_file` removes the newly linked backup if `renameat` fails before swapping the vault. Added a regression test.
+- **L2 (`src/storage.rs`):** `ensure_private_subdir` now `fsync`s the parent directory descriptor (`dir_fd` / `backups_dir_fd`) whenever `mkdirat` creates a new subdirectory.
+- **L3 (`src/storage.rs`):** `TempFileGuard::create` acquires a per-file non-blocking exclusive `flock` (under a brief shared lock on `.keepasswm-server.lock` during upload staging), and `Storage::open` sweeps unlocked stale `.tmp-<pid>-<seq>.part` files under the exclusive startup lock without touching active uploads, symlinks, directories, or vaults. Added a regression test.
+- **L4 (`scripts/keepasswm-server-update.sh`, `tests/updater_script.rs`):** `--force` reinstalling a binary whose SHA-256 matches the currently installed binary now preserves the existing `.prev` rollback copy instead of overwriting it. Added a regression test.
+- **L5 (`scripts/dev/security-hygiene.sh`, `.github/workflows/ci.yml`):** Replaced regex-based workflow scanning with PyYAML (`yaml.safe_load`) AST validation covering flow-mapped triggers/permissions, inline-map/job-level `uses:`, and `workflow_run.head_*` checkouts (while allowing legitimate `env:` references in `pr-preview.yml`), plus a `--self-test` suite run in CI.
+- **L6 (`.github/workflows/release.yml`):** `refs/tags/v*` pushes now require the tag to match `v<Cargo.toml version>` (or `v<Cargo.toml version>-<prerelease>`), verify the tagged commit is an ancestor of `origin/main`, and publish prerelease tags (`-`) with `--prerelease --latest=false` instead of `--latest`.
+

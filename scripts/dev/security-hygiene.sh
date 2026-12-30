@@ -6,21 +6,26 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 cd "$REPO_ROOT"
 
 allow_local_path=0
+self_test=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
     --allow-local-path)
         allow_local_path=1
         shift
         ;;
+    --self-test)
+        self_test=1
+        shift
+        ;;
     -h | --help)
         cat <<'EOF'
-Usage: ./scripts/dev/security-hygiene.sh [--allow-local-path]
+Usage: ./scripts/dev/security-hygiene.sh [--allow-local-path] [--self-test]
 
 Runs deterministic static security and repository-invariant hygiene checks:
-  - Scans ALL .github/workflows/*.yml and *.yaml files dynamically for:
-      * 40-char SHA-pinned `uses:` actions
+  - Parses ALL .github/workflows/*.yml and *.yaml files via PyYAML (`yaml.safe_load`) for:
+      * 40-char SHA-pinned `uses:` actions (including inline flow maps and reusable jobs)
       * No `pull_request` workflow requesting any write permission (`write` or `write-all`)
-      * No `pull_request_target` / `issue_comment` / `workflow_run` workflow checking out PR head refs
+      * No `pull_request_target` / `issue_comment` / `workflow_run` workflow checking out PR or `workflow_run.head_*` refs
   - Enforces `#![forbid(unsafe_code)]` and zero `unsafe` blocks in `src/`
   - Enforces single storage choke point (`src/storage.rs` owns all vault/lock/backup FS I/O)
   - Rejects tracked private keys, keystores, vault files, or compiled ELF/Mach-O/PE binaries
@@ -35,14 +40,28 @@ EOF
     esac
 done
 
-python3 - "$allow_local_path" <<'PY'
+PYTHON_BIN=""
+for candidate in python3 /usr/bin/python3; do
+    if command -v "$candidate" >/dev/null 2>&1 && "$candidate" -c 'import yaml' >/dev/null 2>&1; then
+        PYTHON_BIN="$candidate"
+        break
+    fi
+done
+if [[ -z "$PYTHON_BIN" ]]; then
+    echo "FAIL [security-hygiene]: PyYAML (python3-yaml) is required to parse .github/workflows/*.yml" >&2
+    exit 1
+fi
+
+"$PYTHON_BIN" - "$allow_local_path" "$self_test" <<'PY'
 import glob
 import pathlib
 import re
 import subprocess
 import sys
+import yaml
 
 allow_local_path = sys.argv[1] == "1"
+self_test = sys.argv[2] == "1"
 failures: list[str] = []
 
 
@@ -51,6 +70,267 @@ def fail(msg: str) -> None:
     failures.append(msg)
 
 
+sha_pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
+pr_head_ref_re = re.compile(
+    r"github\.event\.pull_request\.head|github\.head_ref|refs/pull/"
+)
+workflow_run_head_re = re.compile(r"github\.event\.workflow_run\.head_")
+git_checkout_wf_head_re = re.compile(
+    r"\bgit\b[^\n]*\b(?:checkout|fetch|switch|reset)\b[^\n]*github\.event\.workflow_run\.head_"
+)
+
+
+def extract_triggers(doc: dict) -> set[str]:
+    """Extract top-level workflow trigger names from parsed YAML (handling YAML 1.1 `on` -> True)."""
+    on_val = None
+    for key, val in doc.items():
+        if key == "on" or key is True:
+            on_val = val
+            break
+    if isinstance(on_val, str):
+        return {on_val}
+    if isinstance(on_val, list):
+        return {str(item) for item in on_val if isinstance(item, str)}
+    if isinstance(on_val, dict):
+        return {str(k) for k in on_val.keys()}
+    return set()
+
+
+def check_permissions_no_write(perms: object, context: str) -> list[str]:
+    errs: list[str] = []
+    if perms is None:
+        return errs
+    if isinstance(perms, str):
+        if perms.strip().lower() == "write-all":
+            errs.append(
+                f"{context}: pull_request workflow must not request elevated write permissions ({perms})"
+            )
+    elif isinstance(perms, dict):
+        for scope, level in perms.items():
+            if isinstance(level, str) and level.strip().lower() == "write":
+                errs.append(
+                    f"{context}: pull_request workflow must not request elevated write permissions ({scope}: {level})"
+                )
+    else:
+        errs.append(
+            f"{context}: unexpected permissions structure ({type(perms).__name__})"
+        )
+    return errs
+
+
+def iter_strings(obj: object):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from iter_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from iter_strings(item)
+
+
+def audit_workflow_yaml(wf: str, text: str) -> list[str]:
+    errs: list[str] = []
+    try:
+        doc = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return [f"{wf}: invalid YAML ({exc})"]
+
+    if not isinstance(doc, dict):
+        return [f"{wf}: workflow document must be a YAML mapping"]
+
+    triggers = extract_triggers(doc)
+    is_pull_request = "pull_request" in triggers
+    is_privileged = bool(
+        triggers.intersection({"pull_request_target", "issue_comment", "workflow_run"})
+    )
+
+    if is_pull_request:
+        errs.extend(check_permissions_no_write(doc.get("permissions"), f"{wf} (top-level)"))
+
+    jobs = doc.get("jobs")
+    if isinstance(jobs, dict):
+        for job_id, job in jobs.items():
+            if not isinstance(job, dict):
+                continue
+
+            if is_pull_request:
+                errs.extend(
+                    check_permissions_no_write(
+                        job.get("permissions"), f"{wf} (job '{job_id}')"
+                    )
+                )
+
+            # 1a (job-level reusable workflow `uses:`).
+            if "uses" in job:
+                ref = job["uses"]
+                if not isinstance(ref, str) or (
+                    not ref.startswith("./") and not sha_pin_re.match(ref.strip())
+                ):
+                    errs.append(
+                        f"{wf} (job '{job_id}'): action/workflow '{ref}' is not pinned to a 40-char commit SHA"
+                    )
+
+            steps = job.get("steps")
+            if not isinstance(steps, list):
+                continue
+
+            for idx, step in enumerate(steps, start=1):
+                if not isinstance(step, dict):
+                    continue
+                step_ctx = f"{wf} (job '{job_id}', step {idx})"
+
+                # 1a (step-level `uses:`, including inline flow maps `- {uses: ...}`).
+                uses_ref = None
+                if "uses" in step:
+                    ref = step["uses"]
+                    if not isinstance(ref, str) or (
+                        not ref.startswith("./") and not sha_pin_re.match(ref.strip())
+                    ):
+                        errs.append(
+                            f"{step_ctx}: action '{ref}' is not pinned to a 40-char commit SHA"
+                        )
+                    elif isinstance(ref, str):
+                        uses_ref = ref.strip()
+
+                # 1c (privileged workflow PR/workflow_run head checkout checks).
+                if is_privileged:
+                    with_map = step.get("with")
+                    is_checkout = bool(
+                        uses_ref
+                        and (
+                            uses_ref.startswith("actions/checkout@")
+                            or uses_ref.startswith("actions/checkout/")
+                        )
+                    )
+                    if is_checkout and isinstance(with_map, dict):
+                        for input_key in ("ref", "repository"):
+                            val = with_map.get(input_key)
+                            if val is None:
+                                continue
+                            val_str = str(val)
+                            if pr_head_ref_re.search(val_str) or workflow_run_head_re.search(
+                                val_str
+                            ):
+                                errs.append(
+                                    f"{step_ctx}: privileged workflow checkout must never target PR/workflow_run head ({input_key}: {val_str})"
+                                )
+
+                    if with_map is not None:
+                        for s in iter_strings(with_map):
+                            if pr_head_ref_re.search(s):
+                                errs.append(
+                                    f"{step_ctx}: privileged workflow step inputs must never reference PR head refs"
+                                )
+
+                    run_script = step.get("run")
+                    if isinstance(run_script, str):
+                        if pr_head_ref_re.search(run_script) or git_checkout_wf_head_re.search(
+                            run_script
+                        ):
+                            errs.append(
+                                f"{step_ctx}: privileged workflow run script must never check out PR/workflow_run head refs"
+                            )
+
+    return errs
+
+
+def run_self_tests() -> None:
+    pinned_checkout = "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683"
+    must_fail_cases = {
+        "workflow_run_checkout_head_sha": f"""
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+jobs:
+  bad:
+    runs-on: ubuntu-24.04
+    permissions: {{ contents: write }}
+    steps:
+      - uses: {pinned_checkout}
+        with:
+          ref: ${{{{ github.event.workflow_run.head_sha }}}}
+""",
+        "workflow_run_checkout_head_repo": f"""
+on: [workflow_run]
+jobs:
+  bad:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: {pinned_checkout}
+        with:
+          repository: ${{{{ github.event.workflow_run.head_repository.full_name }}}}
+""",
+        "flow_on_pull_request_write_all": f"""
+on: {{ pull_request: {{ branches: [main] }} }}
+permissions: write-all
+jobs:
+  bad:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: {pinned_checkout}
+""",
+        "flow_on_pull_request_job_flow_write": f"""
+on: {{ pull_request: {{}} }}
+jobs:
+  bad:
+    runs-on: ubuntu-24.04
+    permissions: {{ contents: write }}
+    steps:
+      - uses: {pinned_checkout}
+""",
+        "inline_map_unpinned_uses": """
+on: push
+jobs:
+  bad:
+    runs-on: ubuntu-24.04
+    steps:
+      - {uses: actions/checkout@v4}
+""",
+        "unpinned_reusable_job_uses": """
+on: push
+jobs:
+  call:
+    uses: org/repo/.github/workflows/ci.yml@main
+""",
+    }
+
+    for name, content in must_fail_cases.items():
+        errs = audit_workflow_yaml(f"self-test:{name}", content)
+        if not errs:
+            raise AssertionError(f"self-test '{name}' unexpectedly passed")
+
+    valid_workflow_run = """
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+permissions: {}
+jobs:
+  preview:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - env:
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: echo "$HEAD_SHA"
+"""
+    valid_errs = audit_workflow_yaml("self-test:valid_workflow_run", valid_workflow_run)
+    if valid_errs:
+        raise AssertionError(f"valid workflow_run failed: {valid_errs}")
+
+    print(
+        f"PASS [security-hygiene --self-test]: verified {len(must_fail_cases)} rejection cases and 1 valid workflow_run case."
+    )
+
+
+if self_test:
+    run_self_tests()
+    sys.exit(0)
+
 # 1. Dynamic scan of ALL GitHub Actions workflow files (never a hardcoded list).
 workflow_paths = sorted(
     set(glob.glob(".github/workflows/*.yml") + glob.glob(".github/workflows/*.yaml"))
@@ -58,116 +338,10 @@ workflow_paths = sorted(
 if not workflow_paths:
     fail("No workflow files found under .github/workflows/")
 
-sha_pin_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$")
-uses_re = re.compile(r"^\s*(?:-\s*)?uses:\s*(.+?)\s*$")
-# Catch any permission scope set to `write` (block or flow mapping, quoted or unquoted)
-# or `permissions: write-all` inside pull_request workflows.
-any_write_perm_re = re.compile(
-    r"""(?:\bpermissions\s*:\s*['"]?write-all['"]?\b|['"]?[A-Za-z0-9_-]+['"]?\s*:\s*['"]?write['"]?(?:\s*[,}]|\s*$))"""
-)
-pr_head_checkout_re = re.compile(
-    r"github\.event\.pull_request\.head|github\.head_ref|refs/pull/"
-)
-
-
-def parse_workflow_triggers(text: str) -> set[str]:
-    """Extract event trigger names declared under top-level `on:` in a GitHub Actions YAML file."""
-    triggers: set[str] = set()
-    lines = text.splitlines()
-    in_on = False
-    on_indent = 0
-    child_indent: int | None = None
-
-    for raw in lines:
-        stripped = raw.split("#", 1)[0].rstrip()
-        if not stripped.strip():
-            continue
-        indent = len(stripped) - len(stripped.lstrip(" "))
-        content = stripped.strip()
-
-        if not in_on:
-            m = re.match(r'^"?on"?\s*:\s*(.*)$', content)
-            if indent == 0 and m:
-                rest = m.group(1).strip()
-                if rest:
-                    rest = rest.strip("[]")
-                    for item in rest.split(","):
-                        tok = item.strip().strip("\"'")
-                        if tok:
-                            triggers.add(tok)
-                else:
-                    in_on = True
-                    on_indent = indent
-            continue
-
-        if indent <= on_indent:
-            break
-
-        if child_indent is None:
-            child_indent = indent
-
-        if indent == child_indent:
-            if content.startswith("- "):
-                tok = content[2:].strip().strip("\"'")
-                if tok:
-                    triggers.add(tok)
-            else:
-                m_key = re.match(r'^"?([A-Za-z0-9_]+)"?\s*:', content)
-                if m_key:
-                    triggers.add(m_key.group(1))
-    return triggers
-
-
 for wf in workflow_paths:
     text = pathlib.Path(wf).read_text(encoding="utf-8")
-    triggers = parse_workflow_triggers(text)
-
-    # 1a. Every `uses:` action must be pinned to a full 40-char lowercase hex commit SHA.
-    for lineno, raw in enumerate(text.splitlines(), start=1):
-        code = raw.split("#", 1)[0].rstrip()
-        m_uses = uses_re.match(code)
-        if not m_uses:
-            continue
-        ref = m_uses.group(1).strip().strip("\"'")
-        if ref.startswith("./"):
-            continue
-        if not sha_pin_re.match(ref):
-            fail(f"{wf}:{lineno}: action '{ref}' is not pinned to a 40-char commit SHA")
-
-    # 1b. No `pull_request` workflow may request any write permission (block or flow mapping).
-    if "pull_request" in triggers:
-        in_permissions_block = False
-        perm_indent = 0
-        for lineno, raw in enumerate(text.splitlines(), start=1):
-            code = raw.split("#", 1)[0].rstrip()
-            if not code.strip():
-                continue
-            indent = len(code) - len(code.lstrip(" "))
-            stripped = code.strip()
-            if re.match(r'^"?permissions"?\s*:', stripped):
-                if any_write_perm_re.search(stripped):
-                    fail(
-                        f"{wf}:{lineno}: pull_request workflow must not request elevated write permissions ({stripped})"
-                    )
-                in_permissions_block = stripped.endswith(":")
-                perm_indent = indent
-                continue
-            if in_permissions_block:
-                if indent <= perm_indent:
-                    in_permissions_block = False
-                elif any_write_perm_re.search(stripped):
-                    fail(
-                        f"{wf}:{lineno}: pull_request workflow must not request elevated write permissions ({stripped})"
-                    )
-
-    # 1c. Privileged event workflows must never check out PR head/merge refs.
-    if triggers.intersection({"pull_request_target", "issue_comment", "workflow_run"}):
-        for lineno, raw in enumerate(text.splitlines(), start=1):
-            code = raw.split("#", 1)[0]
-            if pr_head_checkout_re.search(code):
-                fail(
-                    f"{wf}:{lineno}: privileged workflow must never reference/checkout PR head refs"
-                )
+    for err in audit_workflow_yaml(wf, text):
+        fail(err)
 
 # 2. Enforce `#![forbid(unsafe_code)]` and zero `unsafe` blocks in `src/`.
 cargo_toml = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")

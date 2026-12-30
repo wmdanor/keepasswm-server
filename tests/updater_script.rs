@@ -323,7 +323,7 @@ fn idempotent_rerun_skips_rewrite_and_force_overrides() {
         "idempotent re-run must not rewrite binary"
     );
 
-    // --force replaces atomically (new inode + creates .prev).
+    // --force replaces atomically (new inode) without creating a redundant same-hash .prev.
     let forced = run_updater(
         &install_path,
         Some(&server.base_url),
@@ -331,7 +331,10 @@ fn idempotent_rerun_skips_rewrite_and_force_overrides() {
         &[],
     );
     assert!(forced.status.success());
-    assert!(install_dir.path().join("keepasswm-server.prev").is_file());
+    assert!(
+        !install_dir.path().join("keepasswm-server.prev").exists(),
+        "--force with identical SHA-256 must not create a same-version .prev"
+    );
     let inode_forced = fs::metadata(&install_path).expect("meta forced").ino();
     assert_ne!(inode_before, inode_forced, "--force should atomically swap");
 }
@@ -1122,5 +1125,343 @@ fn nightly_flag_and_tag_work_end_to_end() {
         String::from_utf8_lossy(&bad_latest.stderr).contains("non-stable tag 'nightly'"),
         "unexpected stderr: {}",
         String::from_utf8_lossy(&bad_latest.stderr)
+    );
+}
+
+#[test]
+fn force_same_sha_preserves_previous_rollback_copy() {
+    let tar_v010 = build_tarball_from_bytes(&fake_server_script("0.1.0"));
+    let tar_v020 = build_tarball_from_bytes(&fake_server_script("0.2.0"));
+    let mut routes = BTreeMap::new();
+    add_release_routes(&mut routes, "v0.1.0", &tar_v010, None);
+    add_release_routes(&mut routes, "v0.2.0", &tar_v020, None);
+    let server = MockReleaseServer::start(routes);
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+    let prev_path = install_dir.path().join("keepasswm-server.prev");
+
+    // 1. Install v0.1.0, then upgrade to v0.2.0 so .prev holds v0.1.0.
+    assert!(
+        run_updater(&install_path, Some(&server.base_url), &["v0.1.0"], &[])
+            .status
+            .success()
+    );
+    assert!(
+        run_updater(&install_path, Some(&server.base_url), &["v0.2.0"], &[])
+            .status
+            .success()
+    );
+    let prev_bytes_before = fs::read(&prev_path).expect("read .prev before --force");
+    let inode_before = fs::metadata(&install_path).expect("meta before").ino();
+
+    // 2. --force reinstalling identical v0.2.0 swaps install_path without clobbering .prev.
+    let forced = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["--force", "v0.2.0"],
+        &[],
+    );
+    assert!(
+        forced.status.success(),
+        "--force reinstall failed: {}",
+        String::from_utf8_lossy(&forced.stderr)
+    );
+    assert_ne!(
+        fs::metadata(&install_path).expect("meta after").ino(),
+        inode_before,
+        "--force should still atomically replace the installed binary"
+    );
+    assert_eq!(
+        fs::read(&prev_path).expect("read .prev after --force"),
+        prev_bytes_before,
+        "--force on identical SHA-256 must preserve the earlier .prev rollback copy"
+    );
+
+    // 3. --rollback must restore v0.1.0 (not v0.2.0).
+    let rollback = run_updater(&install_path, None, &["--rollback"], &[]);
+    assert!(
+        rollback.status.success(),
+        "rollback failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    let ver = Command::new(&install_path)
+        .arg("--version")
+        .output()
+        .expect("run rolled-back binary");
+    assert_eq!(
+        String::from_utf8_lossy(&ver.stdout).trim(),
+        "keepasswm-server 0.1.0"
+    );
+}
+
+/// Builds an isolated `PATH` directory containing symlinks to only the non-privilege-drop
+/// POSIX utilities required by `keepasswm-server-update.sh`, plus a mocked `id` reporting UID 0.
+fn build_root_mock_path_dir() -> TempDir {
+    let bin_dir = TempDir::new().expect("mock bin dir");
+    let host_path = std::env::var_os("PATH").expect("host PATH");
+    let search_dirs: Vec<PathBuf> = std::env::split_paths(&host_path).collect();
+
+    for tool in [
+        "sh",
+        "curl",
+        "tar",
+        "gzip",
+        "sha256sum",
+        "mktemp",
+        "awk",
+        "grep",
+        "uname",
+        "dirname",
+        "basename",
+        "head",
+        "cat",
+        "chmod",
+        "mv",
+        "rm",
+        "mkdir",
+        "readlink",
+    ] {
+        let found = search_dirs
+            .iter()
+            .map(|dir| dir.join(tool))
+            .find(|candidate| candidate.is_file())
+            .unwrap_or_else(|| panic!("required host tool not found in PATH: {tool}"));
+        symlink(&found, bin_dir.path().join(tool)).expect("symlink host tool");
+    }
+
+    let fake_id = bin_dir.path().join("id");
+    fs::write(
+        &fake_id,
+        "#!/bin/sh\nif [ \"${1:-}\" = \"-u\" ]; then\n  printf '0\\n'\n  exit 0\nfi\nexit 1\n",
+    )
+    .expect("write fake id");
+    fs::set_permissions(&fake_id, fs::Permissions::from_mode(0o755)).expect("chmod fake id");
+    bin_dir
+}
+
+fn write_mock_tool(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
+    fs::write(&path, body).expect("write mock tool");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod mock tool");
+}
+
+#[test]
+fn root_probes_use_setpriv_for_install_upgrade_and_rollback() {
+    let tar_v010 = build_tarball_from_bytes(&fake_server_script("0.1.0"));
+    let tar_pr7 = build_tarball_from_bytes(&fake_server_script("0.1.0-pr.7"));
+    let mut routes = BTreeMap::new();
+    add_release_routes(&mut routes, "v0.1.0", &tar_v010, None);
+    add_release_routes(&mut routes, "pr-7", &tar_pr7, None);
+    let server = MockReleaseServer::start(routes);
+
+    let bin_dir = build_root_mock_path_dir();
+    let log_file = bin_dir.path().join("setpriv.log");
+    write_mock_tool(
+        bin_dir.path(),
+        "setpriv",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+            log_file.display()
+        ),
+    );
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+    let path_env = bin_dir.path().to_str().expect("utf8 path");
+
+    // Fresh install of v0.1.0 -> 2 probes (staged + installed).
+    let fresh = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["v0.1.0"],
+        &[("PATH", path_env)],
+    );
+    assert!(
+        fresh.status.success(),
+        "root setpriv fresh install failed: {}",
+        String::from_utf8_lossy(&fresh.stderr)
+    );
+
+    // Upgrade to --pr 7 -> 3 probes (installed v0.1.0 + staged pr-7 + swapped pr-7).
+    let upgrade = run_updater(
+        &install_path,
+        Some(&server.base_url),
+        &["--pr", "7"],
+        &[("PATH", path_env)],
+    );
+    assert!(
+        upgrade.status.success(),
+        "root setpriv --pr 7 failed: {}",
+        String::from_utf8_lossy(&upgrade.stderr)
+    );
+
+    // Rollback -> 3 probes (.prev + current installed + restored installed).
+    let rollback = run_updater(&install_path, None, &["--rollback"], &[("PATH", path_env)]);
+    assert!(
+        rollback.status.success(),
+        "root setpriv rollback failed: {}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+
+    let logged = fs::read_to_string(&log_file).expect("read setpriv log");
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines.len(),
+        8,
+        "expected all 8 version probes (2 fresh + 3 upgrade + 3 rollback) to use setpriv, got:\n{logged}"
+    );
+    for line in &lines {
+        assert!(
+            line.starts_with("--reuid=65534 --regid=65534 --clear-groups --no-new-privs -- ")
+                && line.ends_with(" --version"),
+            "unexpected setpriv invocation: {line}"
+        );
+    }
+}
+
+#[test]
+fn root_probes_fallback_to_runuser_and_su() {
+    let tar_pr7 = build_tarball_from_bytes(&fake_server_script("0.1.0-pr.7"));
+    let mut routes = BTreeMap::new();
+    add_release_routes(&mut routes, "pr-7", &tar_pr7, None);
+    let server = MockReleaseServer::start(routes);
+
+    // 1. When `setpriv` is absent, UID 0 falls back to `runuser -u nobody -- <bin> --version`.
+    {
+        let bin_dir = build_root_mock_path_dir();
+        let log_file = bin_dir.path().join("runuser.log");
+        write_mock_tool(
+            bin_dir.path(),
+            "runuser",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nwhile [ \"$#\" -gt 0 ]; do\n  if [ \"$1\" = \"--\" ]; then shift; break; fi\n  shift\ndone\nexec \"$@\"\n",
+                log_file.display()
+            ),
+        );
+
+        let install_dir = TempDir::new().expect("install dir");
+        let install_path = install_dir.path().join("keepasswm-server");
+        let path_env = bin_dir.path().to_str().expect("utf8 path");
+
+        let out = run_updater(
+            &install_path,
+            Some(&server.base_url),
+            &["--pr", "7"],
+            &[("PATH", path_env)],
+        );
+        assert!(
+            out.status.success(),
+            "root runuser fallback failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = fs::read_to_string(&log_file).expect("read runuser log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 runuser probes, got:\n{logged}");
+        for line in &lines {
+            assert!(
+                line.starts_with("-u nobody -- ") && line.ends_with(" --version"),
+                "unexpected runuser invocation: {line}"
+            );
+        }
+    }
+
+    // 2. When `setpriv` and `runuser` are absent, UID 0 falls back to `su` without path interpolation.
+    {
+        let bin_dir = build_root_mock_path_dir();
+        let log_file = bin_dir.path().join("su.log");
+        write_mock_tool(
+            bin_dir.path(),
+            "su",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nif [ \"$1\" != \"-s\" ] || [ \"$2\" != \"/bin/sh\" ] || [ \"$3\" != \"--\" ] || [ \"$4\" != \"nobody\" ] || [ \"$5\" != \"-c\" ]; then\n  exit 2\nfi\nshift 5\ncmd=\"$1\"\nshift\nexec /bin/sh -c \"$cmd\" \"$@\"\n",
+                log_file.display()
+            ),
+        );
+
+        let install_dir = TempDir::new().expect("install dir");
+        let install_path = install_dir.path().join("keepasswm-server");
+        let path_env = bin_dir.path().to_str().expect("utf8 path");
+
+        let out = run_updater(
+            &install_path,
+            Some(&server.base_url),
+            &["--pr", "7"],
+            &[("PATH", path_env)],
+        );
+        assert!(
+            out.status.success(),
+            "root su fallback failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let logged = fs::read_to_string(&log_file).expect("read su log");
+        let lines: Vec<&str> = logged.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 2 su probes, got:\n{logged}");
+        for line in &lines {
+            assert!(
+                line.starts_with("-s /bin/sh -- nobody -c exec \"$1\" --version sh "),
+                "unexpected su invocation: {line}"
+            );
+        }
+    }
+}
+
+#[test]
+fn root_probes_fail_closed_without_privilege_drop_helper() {
+    let bin_dir = build_root_mock_path_dir();
+    let marker = bin_dir.path().join("ran-as-root");
+    let probe_bin = format!(
+        "#!/bin/sh\ntouch '{}'\nprintf 'keepasswm-server 0.9.9\\n'\n",
+        marker.display()
+    )
+    .into_bytes();
+    let tar_probe = build_tarball_from_bytes(&probe_bin);
+    let mut fail_routes = BTreeMap::new();
+    add_release_routes(&mut fail_routes, "pr-9", &tar_probe, None);
+    let fail_server = MockReleaseServer::start(fail_routes);
+
+    let install_dir = TempDir::new().expect("install dir");
+    let install_path = install_dir.path().join("keepasswm-server");
+    let path_env = bin_dir.path().to_str().expect("utf8 path");
+
+    // Install path must fail closed without executing the downloaded PR binary.
+    let out = run_updater(
+        &install_path,
+        Some(&fail_server.base_url),
+        &["--pr", "9"],
+        &[("PATH", path_env)],
+    );
+    assert!(
+        !out.status.success(),
+        "UID 0 without privilege-drop helper must fail closed"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Refusing to execute binary as root"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(
+        !marker.exists(),
+        "downloaded binary must never execute when privilege drop is unavailable"
+    );
+    assert!(
+        !install_path.exists(),
+        "install path must remain untouched on fail-closed"
+    );
+
+    // Rollback path must also fail closed without executing .prev as root.
+    let prev_path = install_dir.path().join("keepasswm-server.prev");
+    fs::write(&prev_path, &probe_bin).expect("write .prev");
+    fs::set_permissions(&prev_path, fs::Permissions::from_mode(0o755)).expect("chmod .prev");
+
+    let rb_out = run_updater(&install_path, None, &["--rollback"], &[("PATH", path_env)]);
+    assert!(
+        !rb_out.status.success(),
+        "UID 0 rollback without privilege-drop helper must fail closed"
+    );
+    assert!(String::from_utf8_lossy(&rb_out.stderr).contains("Refusing to execute binary as root"));
+    assert!(
+        !marker.exists(),
+        ".prev binary must never execute as root when privilege drop is unavailable"
     );
 }

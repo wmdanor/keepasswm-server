@@ -181,7 +181,7 @@ short_sha() {
 }
 
 check_required_tools() {
-    for tool in curl tar sha256sum mktemp awk grep; do
+    for tool in id curl tar sha256sum mktemp awk grep; do
         if ! command -v "$tool" >/dev/null 2>&1; then
             die "Required tool not found in PATH: ${tool}"
         fi
@@ -189,6 +189,54 @@ check_required_tools() {
     if [ "$RECONNECT" -eq 1 ] && ! command -v readlink >/dev/null 2>&1; then
         die "Required tool not found in PATH: readlink"
     fi
+}
+
+PROBE_RUNNER=""
+
+# Never execute downloaded or target binaries as root during --version probes.
+# When effective UID is 0, drop privileges via setpriv, runuser, or su, or fail closed.
+configure_probe_runner() {
+    euid="$(id -u)" || die "Failed to determine effective UID"
+    case "$euid" in
+        0)
+            if command -v setpriv >/dev/null 2>&1; then
+                PROBE_RUNNER="setpriv"
+            elif command -v runuser >/dev/null 2>&1; then
+                PROBE_RUNNER="runuser"
+            elif command -v su >/dev/null 2>&1; then
+                PROBE_RUNNER="su"
+            else
+                die "Refusing to execute binary as root: setpriv, runuser, or su is required to drop privileges"
+            fi
+            ;;
+        *[!0-9]* | "")
+            die "Failed to determine numeric effective UID: ${euid}"
+            ;;
+        *)
+            PROBE_RUNNER="direct"
+            ;;
+    esac
+}
+
+run_version_probe() {
+    probe_bin="$1"
+    case "$PROBE_RUNNER" in
+        direct)
+            "$probe_bin" --version
+            ;;
+        setpriv)
+            setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs -- "$probe_bin" --version
+            ;;
+        runuser)
+            runuser -u nobody -- "$probe_bin" --version
+            ;;
+        su)
+            su -s /bin/sh -- nobody -c 'exec "$1" --version' sh "$probe_bin"
+            ;;
+        *)
+            die "Refusing to execute binary probe: uninitialized privilege-drop runner"
+            ;;
+    esac
 }
 
 detect_platform() {
@@ -228,7 +276,7 @@ reconnect_running_servers() {
 
 verify_binary_version() {
     bin_path="$1"
-    ver_out="$("$bin_path" --version 2>&1)" || die "Binary failed --version check: ${bin_path}"
+    ver_out="$(run_version_probe "$bin_path" 2>&1)" || die "Binary failed --version check: ${bin_path}"
     ver_line="$(printf '%s\n' "$ver_out" | head -n 1)"
     case "$ver_line" in
         "${BIN_NAME} "*)
@@ -241,7 +289,7 @@ verify_binary_version() {
 }
 
 get_installed_version() {
-    if ver_raw="$("$1" --version 2>/dev/null)"; then
+    if ver_raw="$(run_version_probe "$1" 2>/dev/null)"; then
         ver_first="$(printf '%s\n' "$ver_raw" | head -n 1)"
         if [ -n "$ver_first" ]; then
             printf '%s' "$ver_first"
@@ -393,12 +441,13 @@ fi
 [ ! -L "$INSTALL_PATH" ] || die "Refusing to operate on symlink: ${INSTALL_PATH}"
 
 if [ "$ROLLBACK" -eq 1 ]; then
-    for tool in sha256sum mktemp awk; do
+    for tool in id sha256sum mktemp awk; do
         command -v "$tool" >/dev/null 2>&1 || die "Required tool not found in PATH: ${tool}"
     done
     if [ "$RECONNECT" -eq 1 ] && ! command -v readlink >/dev/null 2>&1; then
         die "Required tool not found in PATH: readlink"
     fi
+    configure_probe_runner
     [ ! -L "$PREV_PATH" ] || die "Refusing to operate on symlink backup: ${PREV_PATH}"
     [ -f "$PREV_PATH" ] || die "No backup binary found at ${PREV_PATH}"
     if [ -e "$INSTALL_PATH" ]; then
@@ -430,6 +479,7 @@ if [ "$ROLLBACK" -eq 1 ]; then
 fi
 
 check_required_tools
+configure_probe_runner
 detect_platform
 
 # Resolve latest stable release tag via GitHub's standard HTTP redirect (no JSON parsing).
@@ -566,7 +616,8 @@ chmod 0755 "$NEW_STAGE"
 new_version="$(verify_binary_version "$NEW_STAGE")"
 
 # Atomic same-filesystem backup and swap.
-if [ -e "$INSTALL_PATH" ]; then
+# Preserve an existing .prev rollback copy when --force reinstalls identical bytes.
+if [ -e "$INSTALL_PATH" ] && [ "$old_bin_sha" != "$new_bin_sha" ]; then
     [ ! -L "$PREV_PATH" ] || die "Refusing to overwrite symlink backup: ${PREV_PATH}"
     if [ -e "$PREV_PATH" ]; then
         [ -f "$PREV_PATH" ] || die "Existing backup path is not a regular file: ${PREV_PATH}"

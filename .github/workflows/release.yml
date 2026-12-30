@@ -61,16 +61,41 @@ jobs:
             exit 1
           fi
 
+          IS_PRERELEASE="false"
           if [[ "${REF}" == refs/tags/v* ]]; then
             CHANNEL="stable"
             RELEASE_TAG="${REF_NAME}"
             IS_TAG_PUSH="true"
+
+            if [[ "${RELEASE_TAG}" == "v${BASE_VER}" ]]; then
+              IS_PRERELEASE="false"
+            elif [[ "${RELEASE_TAG}" == "v${BASE_VER}-"* ]]; then
+              PRERELEASE_SUFFIX="${RELEASE_TAG#v${BASE_VER}-}"
+              if [[ ! "${PRERELEASE_SUFFIX}" =~ ^[0-9A-Za-z]+(\.[0-9A-Za-z]+)*$ ]]; then
+                echo "::error::Invalid prerelease suffix in tag ${RELEASE_TAG} (expected v${BASE_VER}-<alnum>[.<alnum>...])"
+                exit 1
+              fi
+              IS_PRERELEASE="true"
+            else
+              echo "::error::Tag ${RELEASE_TAG} does not match Cargo.toml version v${BASE_VER} (or v${BASE_VER}-<prerelease>)."
+              exit 1
+            fi
+
+            if ! git rev-parse -q --verify refs/remotes/origin/main >/dev/null; then
+              echo "::error::Missing refs/remotes/origin/main; cannot verify tag ancestry."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "${COMMIT_SHA}" refs/remotes/origin/main; then
+              echo "::error::Tagged commit ${COMMIT_SHA} is not reachable on origin/main; refusing to publish ${RELEASE_TAG}."
+              exit 1
+            fi
           elif [[ "${REF}" == "refs/heads/main" ]]; then
             CANDIDATE_TAG="v${BASE_VER}"
             IS_TAG_PUSH="false"
             if git rev-parse -q --verify "refs/tags/${CANDIDATE_TAG}" >/dev/null; then
               CHANNEL="nightly"
               RELEASE_TAG="nightly"
+              IS_PRERELEASE="true"
             else
               CHANNEL="stable"
               RELEASE_TAG="${CANDIDATE_TAG}"
@@ -103,8 +128,9 @@ jobs:
             echo "tag=${RELEASE_TAG}"
             echo "short_sha=${SHORT_SHA}"
             echo "is_tag_push=${IS_TAG_PUSH}"
+            echo "is_prerelease=${IS_PRERELEASE}"
           } >> "${GITHUB_OUTPUT}"
-          echo "Publishing ${CHANNEL} release ${RELEASE_TAG} (${SHORT_SHA}) from ${REF}"
+          echo "Publishing ${CHANNEL} release ${RELEASE_TAG} (prerelease=${IS_PRERELEASE}, ${SHORT_SHA}) from ${REF}"
 
       - name: Install pinned Rust toolchain and musl targets
         run: |
@@ -178,6 +204,7 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
           SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
           IS_TAG_PUSH: ${{ steps.meta.outputs.is_tag_push }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
@@ -197,13 +224,18 @@ jobs:
               exit 1
             fi
 
+            RELEASE_FLAGS=(--latest)
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              RELEASE_FLAGS=(--prerelease --latest=false)
+            fi
+
             gh release create "${RELEASE_TAG}" \
               "${X86_TAR}" \
               "${ARM_TAR}" \
               dist/SHA256SUMS \
               -R "${GITHUB_REPOSITORY}" \
               --target "${COMMIT_SHA}" \
-              --latest \
+              "${RELEASE_FLAGS[@]}" \
               --title "KeePassWM Server ${RELEASE_TAG}" \
               --generate-notes
           elif [[ "${CHANNEL}" == "nightly" ]]; then
